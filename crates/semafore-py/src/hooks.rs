@@ -1,6 +1,7 @@
 //! [`AgentHooks`] implemented by a Python agent object on an asyncio loop.
 
 use crate::PySession;
+use crate::sim::ClockShared;
 use pyo3::prelude::*;
 use pyo3::types::{PyCFunction, PyTuple};
 use semafore_core::reducer::TaskOutcome;
@@ -10,12 +11,15 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
+#[derive(Clone)]
 pub struct PyHooks {
     agent: Arc<Py<PyAny>>,
     event_loop: Arc<Py<PyAny>>,
     system_prompt: String,
     tools: Vec<ToolSpec>,
     watched: Vec<String>,
+    /// Set only in `simulate`: Python is marked busy whenever work is posted to its loop.
+    clock: Option<Arc<ClockShared>>,
 }
 
 impl PyHooks {
@@ -32,6 +36,15 @@ impl PyHooks {
             system_prompt,
             tools,
             watched,
+            clock: None,
+        }
+    }
+
+    /// The same hooks, posting work through the simulation clock.
+    pub(crate) fn with_clock(&self, clock: Arc<ClockShared>) -> Self {
+        Self {
+            clock: Some(clock),
+            ..self.clone()
         }
     }
 
@@ -45,14 +58,21 @@ impl PyHooks {
     {
         let agent = self.agent.clone();
         let event_loop = self.event_loop.clone();
+        let clock = self.clock.clone();
         Box::pin(async move {
             let (tx, rx) = oneshot::channel::<Result<String, String>>();
+            let now = clock.as_ref().map(|c| c.elapsed_us());
+            let posted_clock = clock.clone();
             let submitted = tokio::task::spawn_blocking(move || {
-                Python::attach(|py| submit(py, &agent, &event_loop, method, args, tx))
+                let posted = Python::attach(|py| submit(py, &agent, &event_loop, method, args, tx));
+                if let (Some(c), Some(now)) = (posted_clock, now) {
+                    c.mark_busy(now);
+                }
+                posted
             })
             .await;
             let future = match submitted {
-                Ok(Ok(f)) => PendingCall(Some(Arc::new(f))),
+                Ok(Ok(f)) => PendingCall(Some(Arc::new(f)), clock),
                 Ok(Err(e)) => return Err(e),
                 Err(e) => return Err(format!("could not reach Python: {e}")),
             };
@@ -107,7 +127,7 @@ where
 }
 
 /// Cancels the Python future if dropped before it finished.
-struct PendingCall(Option<Arc<Py<PyAny>>>);
+struct PendingCall(Option<Arc<Py<PyAny>>>, Option<Arc<ClockShared>>);
 
 impl PendingCall {
     fn finish(mut self) {
@@ -118,11 +138,16 @@ impl PendingCall {
 impl Drop for PendingCall {
     fn drop(&mut self) {
         let Some(future) = self.0.take() else { return };
+        let clock = self.1.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let now = clock.as_ref().map(|c| c.elapsed_us());
             handle.spawn_blocking(move || {
                 Python::attach(|py| {
                     let _ = future.bind(py).call_method0("cancel");
                 });
+                if let (Some(c), Some(now)) = (clock, now) {
+                    c.mark_busy(now);
+                }
             });
         }
     }

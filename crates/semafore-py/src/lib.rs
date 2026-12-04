@@ -7,6 +7,7 @@
 
 mod client;
 mod hooks;
+mod sim;
 
 use hooks::PyHooks;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -294,5 +295,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyServer>()?;
     m.add_class::<client::PyClient>()?;
     m.add_function(wrap_pyfunction!(run_transcript, m)?)?;
+    m.add_class::<sim::PySimClock>()?;
+    m.add_function(wrap_pyfunction!(sim::simulate, m)?)?;
     Ok(())
 }

@@ -7,9 +7,14 @@ A minimal Semafore Runtime agent that deploys with the existing `sema-app deploy
 semafore dev ../templates/agent-starter/agent.py
 semafore chat ws://127.0.0.1:8765/agent
 
-# Container (from sdk/):
-docker build -f templates/agent-starter/Dockerfile -t agent-starter .
+# Container, built from this directory as sema-app does:
+./vendor-sdk.sh                      # until semafore is on PyPI
+docker build --platform linux/amd64 -t agent-starter .
 docker run --rm -p 8765:8765 agent-starter
+
+# Behind the local Semafore gateway, then deployed:
+sema-app run
+sema-app deploy
 ```
 
 `app.json` follows the managed-app contract: WebSocket on `/agent`, health on `/health`, one

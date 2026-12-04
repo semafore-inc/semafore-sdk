@@ -20,7 +20,8 @@ semafore-core.workspace = true
 semafore-models.workspace = true
 semafore-server.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["net"] }
+# test-util: `simulate` runs the driver on a paused clock.
+tokio = { workspace = true, features = ["net", "test-util"] }
 tokio-util.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
