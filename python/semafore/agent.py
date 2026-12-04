@@ -1,0 +1,316 @@
+"""The high-level agent API: tools, change handlers and background tasks."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import logging
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from . import _native
+from ._schema import parameters_schema
+from .models import Model
+
+__all__ = ["Agent", "Change", "Context", "Models", "TaskContext"]
+
+Lane = Literal["control", "responsive", "perception", "background"]
+Survives = Literal["turn", "interrupt", "detach"]
+Handler = Callable[["Context", "Change"], Awaitable[None]]
+TaskFn = Callable[..., Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class Change:
+    """A committed context change."""
+
+    key: str
+    version: int
+    context_version: int
+    value: Any
+
+    @property
+    def observation(self) -> Any:
+        """For ``obs.*`` keys, the observation payload: text, or the JSON value."""
+        data = self.value.get("data") if isinstance(self.value, dict) else None
+        if not isinstance(data, dict):
+            return None
+        return data.get("text") if data.get("kind") == "text" else data.get("value")
+
+
+@dataclass(frozen=True)
+class Models:
+    """Models available to handlers and tasks."""
+
+    fast: Model
+    slow: Model
+    extra: Mapping[str, Model] = field(default_factory=dict)
+
+    def __getitem__(self, name: str) -> Model:
+        """A model by role (`fast`, `slow`) or extra name."""
+        if name in ("fast", "slow"):
+            return getattr(self, name)
+        return self.extra[name]
+
+
+def _matches(pattern: str, key: str) -> bool:
+    if pattern.endswith("*"):
+        return key.startswith(pattern[:-1])
+    return pattern == key
+
+
+@dataclass(frozen=True)
+class _Tool:
+    name: str
+    description: str
+    fn: Callable[..., Any]
+    takes_ctx: bool
+    parameters: dict[str, Any]
+
+    def spec(self) -> dict[str, Any]:
+        return {"name": self.name, "description": self.description, "parameters": self.parameters}
+
+    async def invoke(self, ctx: Context, args: dict[str, Any]) -> Any:
+        call_args = (ctx,) if self.takes_ctx else ()
+        if inspect.iscoroutinefunction(self.fn):
+            return await self.fn(*call_args, **args)
+        # Synchronous tools run off the loop so they cannot stall other handlers.
+        return await asyncio.to_thread(self.fn, *call_args, **args)
+
+
+def _takes_ctx(fn: Callable[..., Any]) -> bool:
+    params = list(inspect.signature(fn).parameters.values())
+    if not params:
+        return False
+    first = params[0]
+    ann = first.annotation
+    return (
+        first.name == "ctx"
+        or (isinstance(ann, type) and issubclass(ann, Context))
+        or ann in ("Context", "sf.Context")
+    )
+
+
+class Context:
+    """What handlers see of their session.
+
+    ``commit`` here is unconditional: use it for perception and agent state. Results that
+    depend on what a task read go through :meth:`TaskContext.commit`, which is fenced.
+    """
+
+    def __init__(self, agent: Agent, session: _native.Session) -> None:
+        """Wraps a native session for one handler call."""
+        self._agent = agent
+        self._session = session
+
+    @property
+    def session_id(self) -> str:
+        """The session this context belongs to."""
+        return self._session.session_id
+
+    @property
+    def models(self) -> Models:
+        """Models available to this agent."""
+        return self._agent.models
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """The latest committed value of `key`."""
+        raw = self._session.get(key)
+        return default if raw is None else json.loads(raw)
+
+    def snapshot(self) -> dict[str, Any]:
+        """Every committed key and value."""
+        return json.loads(self._session.snapshot())
+
+    def commit(self, key: str, value: Any) -> None:
+        """Writes `key` unconditionally."""
+        self._session.commit(key, json.dumps(value))
+
+    def spawn(
+        self,
+        fn: TaskFn,
+        *,
+        reads: tuple[str, ...] | list[str] = (),
+        lane: Lane = "background",
+        survives: Survives = "turn",
+        deadline: float | None = None,
+        **args: Any,
+    ) -> None:
+        """Starts ``fn(ctx, **args)`` as a task.
+
+        Its result is committed only if every key in ``reads`` is unchanged when it finishes.
+        ``survives="turn"`` (the default) cancels it when the user's turn is interrupted or
+        superseded; ``"interrupt"`` keeps it running. ``deadline`` is in seconds.
+        """
+        name = self._agent.task(fn)
+        deadline_ms = None if deadline is None else max(1, int(deadline * 1000))
+        self._session.spawn(name, list(reads), lane, survives, deadline_ms, json.dumps(args))
+
+
+class TaskContext(Context):
+    """Context inside a spawned task. ``commit`` is fenced on the task's reads."""
+
+    def __init__(
+        self, agent: Agent, session: _native.Session, task_id: str, deps: list[dict[str, Any]]
+    ) -> None:
+        """Wraps a native session for one task run."""
+        super().__init__(agent, session)
+        self.task_id = task_id
+        self.deps = deps
+        self._result: tuple[str, Any] | None = None
+
+    def commit(self, key: str, value: Any) -> None:
+        """Commits ``value`` when the task finishes, if its reads are still current.
+
+        One commit per task; otherwise the result is dropped as obsolete.
+        """
+        if self._result is not None:
+            raise RuntimeError("a task commits at most one result")
+        self._result = (key, value)
+
+
+class Agent:
+    """A realtime agent.
+
+    ``model`` (also ``models.fast``) answers the user and calls tools. ``slow`` is for
+    background tasks and defaults to ``model``.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        model: Model,
+        *,
+        instructions: str = "",
+        slow: Model | None = None,
+        models: Mapping[str, Model] | None = None,
+    ) -> None:
+        """Creates an agent; register tools, handlers and tasks before running it."""
+        self.name = name
+        self.instructions = instructions
+        self.models = Models(fast=model, slow=slow or model, extra=dict(models or {}))
+        self._tools: dict[str, _Tool] = {}
+        self._handlers: list[tuple[str, Handler]] = []
+        self._tasks: dict[str, TaskFn] = {}
+        self._log = logging.getLogger(f"semafore.agent.{name}")
+
+    # ---- registration --------------------------------------------------------------------
+
+    def tool(
+        self,
+        fn: Callable[..., Any] | None = None,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        effect: Literal["read", "write"] = "read",
+    ) -> Any:
+        """Registers a tool the model may call. Parameters come from type hints.
+
+        Only ``effect="read"`` tools exist so far; durable write actions with confirmation and
+        idempotency arrive in a later release.
+        """
+        if effect != "read":
+            raise NotImplementedError(
+                "write tools need durable actions, which are not available yet"
+            )
+
+        def register(f: Callable[..., Any]) -> Callable[..., Any]:
+            takes_ctx = _takes_ctx(f)
+            tool = _Tool(
+                name=name or f.__name__,
+                description=description or inspect.getdoc(f) or "",
+                fn=f,
+                takes_ctx=takes_ctx,
+                parameters=parameters_schema(f, 1 if takes_ctx else 0),
+            )
+            self._tools[tool.name] = tool
+            return f
+
+        return register(fn) if fn is not None else register
+
+    def on(self, pattern: str) -> Callable[[Handler], Handler]:
+        """Calls the handler whenever a matching key changes.
+
+        ``pattern`` is a key (``"obs.camera"``), a prefix ending in ``*``, or ``"*"``.
+        """
+
+        def register(fn: Handler) -> Handler:
+            if not inspect.iscoroutinefunction(fn):
+                raise TypeError("change handlers must be async functions")
+            self._handlers.append((pattern, fn))
+            return fn
+
+        return register
+
+    def task(self, fn: TaskFn) -> str:
+        """Registers ``fn`` as a task and returns its name. ``spawn`` does this for you."""
+        if not inspect.iscoroutinefunction(fn):
+            raise TypeError("tasks must be async functions")
+        name = f"{fn.__module__}.{fn.__qualname__}"
+        self._tasks.setdefault(name, fn)
+        return name
+
+    # ---- runtime glue (called by the Rust runtime on the agent's loop) ------------------
+
+    def _spec(
+        self, loop: asyncio.AbstractEventLoop, revision: str | None = None
+    ) -> _native.AgentSpec:
+        tools = json.dumps([t.spec() for t in self._tools.values()])
+        watched = sorted({p for p, _ in self._handlers})
+        return _native.AgentSpec(
+            self.models.fast._native, self, loop, self.instructions, tools, watched, revision
+        )
+
+    async def _call_tool(self, name: str, args_json: str, session: _native.Session) -> str:
+        tool = self._tools.get(name)
+        if tool is None:
+            raise LookupError(f"unknown tool {name!r}")
+        args = json.loads(args_json) if args_json.strip() else {}
+        if not isinstance(args, dict):
+            raise TypeError("tool arguments must be a JSON object")
+        try:
+            result = await tool.invoke(Context(self, session), args)
+        except Exception:
+            self._log.exception("tool %s failed", name)
+            raise
+        return json.dumps(result, default=str)
+
+    async def _on_change(
+        self,
+        key: str,
+        version: int,
+        context_version: int,
+        value_json: str,
+        session: _native.Session,
+    ) -> None:
+        change = Change(key, version, context_version, json.loads(value_json))
+        ctx = Context(self, session)
+        for pattern, fn in self._handlers:
+            if not _matches(pattern, key):
+                continue
+            try:
+                await fn(ctx, change)
+            except Exception:
+                self._log.exception("handler for %s failed on %s", pattern, key)
+
+    async def _run_task(
+        self, task_id: str, name: str, args_json: str, deps_json: str, session: _native.Session
+    ) -> str:
+        fn = self._tasks.get(name)
+        if fn is None:
+            return json.dumps({"kind": "failed", "reason": f"unknown task {name!r}"})
+        args = json.loads(args_json)
+        ctx = TaskContext(self, session, task_id, json.loads(deps_json))
+        try:
+            await fn(ctx, **(args or {}))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self._log.exception("task %s (%s) failed", name, task_id)
+            return json.dumps({"kind": "failed", "reason": f"{type(e).__name__}: {e}"})
+        if ctx._result is None:
+            return json.dumps({"kind": "done"})
+        key, value = ctx._result
+        return json.dumps({"kind": "commit", "key": key, "value": value}, default=str)

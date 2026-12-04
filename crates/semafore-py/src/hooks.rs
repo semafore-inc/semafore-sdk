@@ -1,0 +1,208 @@
+//! [`AgentHooks`] implemented by a Python agent object on an asyncio loop.
+
+use crate::PySession;
+use pyo3::prelude::*;
+use pyo3::types::{PyCFunction, PyTuple};
+use semafore_core::reducer::TaskOutcome;
+use semafore_models::{BoxFuture, ToolCall, ToolSpec};
+use semafore_server::{AgentHooks, Change, SessionHandle, TaskRun};
+use serde_json::Value;
+use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
+
+pub struct PyHooks {
+    agent: Arc<Py<PyAny>>,
+    event_loop: Arc<Py<PyAny>>,
+    system_prompt: String,
+    tools: Vec<ToolSpec>,
+    watched: Vec<String>,
+}
+
+impl PyHooks {
+    pub fn new(
+        agent: Py<PyAny>,
+        event_loop: Py<PyAny>,
+        system_prompt: String,
+        tools: Vec<ToolSpec>,
+        watched: Vec<String>,
+    ) -> Self {
+        Self {
+            agent: Arc::new(agent),
+            event_loop: Arc::new(event_loop),
+            system_prompt,
+            tools,
+            watched,
+        }
+    }
+
+    /// Runs `agent.<method>(*args)` on the agent's loop and returns its string result.
+    ///
+    /// The GIL is taken only on a blocking thread, never on a runtime worker. Dropping the
+    /// returned future cancels the Python task.
+    fn call<A>(&self, method: &'static str, args: A) -> BoxFuture<Result<String, String>>
+    where
+        A: for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyTuple>> + Send + 'static,
+    {
+        let agent = self.agent.clone();
+        let event_loop = self.event_loop.clone();
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel::<Result<String, String>>();
+            let submitted = tokio::task::spawn_blocking(move || {
+                Python::attach(|py| submit(py, &agent, &event_loop, method, args, tx))
+            })
+            .await;
+            let future = match submitted {
+                Ok(Ok(f)) => PendingCall(Some(Arc::new(f))),
+                Ok(Err(e)) => return Err(e),
+                Err(e) => return Err(format!("could not reach Python: {e}")),
+            };
+            let result = rx
+                .await
+                .unwrap_or_else(|_| Err("the Python handler was dropped".into()));
+            future.finish();
+            result
+        })
+    }
+}
+
+/// Submits the coroutine and wires its completion to `tx`. Returns the concurrent future.
+fn submit<A>(
+    py: Python<'_>,
+    agent: &Py<PyAny>,
+    event_loop: &Py<PyAny>,
+    method: &'static str,
+    args: A,
+    tx: oneshot::Sender<Result<String, String>>,
+) -> Result<Py<PyAny>, String>
+where
+    A: for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyTuple>>,
+{
+    let run = || -> PyResult<Py<PyAny>> {
+        let coro = agent.bind(py).call_method1(method, args(py)?)?;
+        let asyncio = py.import("asyncio")?;
+        let future =
+            asyncio.call_method1("run_coroutine_threadsafe", (coro, event_loop.bind(py)))?;
+        let tx = Mutex::new(Some(tx));
+        let done = PyCFunction::new_closure(
+            py,
+            None,
+            None,
+            move |a: &Bound<'_, PyTuple>, _| -> PyResult<()> {
+                let f = a.get_item(0)?;
+                let result = match f.call_method0("result") {
+                    Ok(v) if v.is_none() => Ok(String::new()),
+                    Ok(v) => v.extract::<String>().map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                if let Some(tx) = tx.lock().ok().and_then(|mut t| t.take()) {
+                    let _ = tx.send(result);
+                }
+                Ok(())
+            },
+        )?;
+        future.call_method1("add_done_callback", (done,))?;
+        Ok(future.unbind())
+    };
+    run().map_err(|e| e.to_string())
+}
+
+/// Cancels the Python future if dropped before it finished.
+struct PendingCall(Option<Arc<Py<PyAny>>>);
+
+impl PendingCall {
+    fn finish(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PendingCall {
+    fn drop(&mut self) {
+        let Some(future) = self.0.take() else { return };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                Python::attach(|py| {
+                    let _ = future.bind(py).call_method0("cancel");
+                });
+            });
+        }
+    }
+}
+
+fn session(py: Python<'_>, handle: SessionHandle) -> PyResult<Bound<'_, PySession>> {
+    Bound::new(py, PySession { inner: handle })
+}
+
+impl AgentHooks for PyHooks {
+    fn system_prompt(&self) -> String {
+        self.system_prompt.clone()
+    }
+
+    fn tools(&self) -> Vec<ToolSpec> {
+        self.tools.clone()
+    }
+
+    fn watched(&self) -> Vec<String> {
+        self.watched.clone()
+    }
+
+    fn call_tool(&self, call: ToolCall, handle: SessionHandle) -> BoxFuture<Result<Value, String>> {
+        let fut = self.call("_call_tool", move |py| {
+            PyTuple::new(
+                py,
+                [
+                    call.name.into_pyobject(py)?.into_any(),
+                    call.arguments.into_pyobject(py)?.into_any(),
+                    session(py, handle)?.into_any(),
+                ],
+            )
+        });
+        Box::pin(async move {
+            let s = fut.await?;
+            Ok(serde_json::from_str(&s).unwrap_or(Value::String(s)))
+        })
+    }
+
+    fn on_change(&self, change: Change, handle: SessionHandle) -> BoxFuture<()> {
+        let fut = self.call("_on_change", move |py| {
+            PyTuple::new(
+                py,
+                [
+                    change.key.into_pyobject(py)?.into_any(),
+                    change.version.into_pyobject(py)?.into_any(),
+                    change.context_version.into_pyobject(py)?.into_any(),
+                    change.value.to_string().into_pyobject(py)?.into_any(),
+                    session(py, handle)?.into_any(),
+                ],
+            )
+        });
+        Box::pin(async move {
+            if let Err(e) = fut.await {
+                eprintln!("semafore: change handler failed: {e}");
+            }
+        })
+    }
+
+    fn run_task(&self, task: TaskRun, handle: SessionHandle) -> BoxFuture<TaskOutcome> {
+        let deps = serde_json::to_string(&task.deps).unwrap_or_else(|_| "[]".into());
+        let fut = self.call("_run_task", move |py| {
+            PyTuple::new(
+                py,
+                [
+                    task.wire_id.into_pyobject(py)?.into_any(),
+                    task.name.into_pyobject(py)?.into_any(),
+                    task.args.to_string().into_pyobject(py)?.into_any(),
+                    deps.into_pyobject(py)?.into_any(),
+                    session(py, handle)?.into_any(),
+                ],
+            )
+        });
+        Box::pin(async move {
+            match fut.await {
+                Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| TaskOutcome::Failed {
+                    reason: format!("invalid task outcome: {e}"),
+                }),
+                Err(reason) => TaskOutcome::Failed { reason },
+            }
+        })
+    }
+}

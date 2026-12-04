@@ -1,0 +1,29 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "semafore"
+description = "Build realtime multimodal agents on a Rust runtime: perception, model coordination, interruptions, context and tools."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Framework :: AsyncIO",
+]
+
+[project.scripts]
+semafore = "semafore.cli:main"
+
+[tool.maturin]
+manifest-path = "../crates/semafore-py/Cargo.toml"
+module-name = "semafore._native"
+python-source = "."
+python-packages = ["semafore"]
+features = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

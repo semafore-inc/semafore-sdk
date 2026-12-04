@@ -1,0 +1,14 @@
+{
+  "name": "agent-starter",
+  "image": "placeholder.invalid/agent-starter@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "command": ["semafore", "serve", "/app/agent.py"],
+  "port": 8765,
+  "path": "/agent",
+  "protocol": "websocket",
+  "health": {"path": "/health", "startup_timeout_s": 60},
+  "gpu": {"type": "", "count": 0},
+  "sessions_per_replica": 1,
+  "session": {"idle_timeout_s": 60, "max_duration_s": 600},
+  "recycle": "restart_after_session",
+  "scaling": {"min_warm": 1, "max_replicas": 1}
+}

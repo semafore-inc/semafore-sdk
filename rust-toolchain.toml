@@ -1,0 +1,5 @@
+# Tracks stable; the minimum supported version is `rust-version` in Cargo.toml.
+# Developed and tested on 1.100.1 (2026-12-04).
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
