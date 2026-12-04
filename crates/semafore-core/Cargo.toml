@@ -16,6 +16,10 @@ tokio.workspace = true
 tokio-util.workspace = true
 arc-swap.workspace = true
 
+# Model checking of the edge protocol: RUSTFLAGS="--cfg semafore_loom" (see src/sync.rs).
+[target.'cfg(semafore_loom)'.dependencies]
+loom = { version = "0.7", features = ["futures"] }
+
 [dev-dependencies]
 proptest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

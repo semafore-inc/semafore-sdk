@@ -16,10 +16,10 @@ repository = "https://github.com/semafore/semafore"
 rust-version = "1.85"
 
 [workspace.dependencies]
-semafore-protocol = { path = "crates/semafore-protocol" }
-semafore-core = { path = "crates/semafore-core" }
-semafore-models = { path = "crates/semafore-models" }
-semafore-server = { path = "crates/semafore-server" }
+semafore-protocol = { path = "crates/semafore-protocol", version = "0.1.0" }
+semafore-core = { path = "crates/semafore-core", version = "0.1.0" }
+semafore-models = { path = "crates/semafore-models", version = "0.1.0" }
+semafore-server = { path = "crates/semafore-server", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1"
@@ -31,11 +31,12 @@ proptest = "1"
 futures-util = "0.3"
 reqwest = { version = "0.13", features = ["json", "stream"] }
 axum = { version = "0.8", features = ["ws"] }
-tokio-tungstenite = "0.30"
+tokio-tungstenite = "0.29"
 tracing = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(semafore_loom)"] }
 
 [workspace.lints.clippy]
 dbg_macro = "deny"

@@ -4,9 +4,8 @@
 //! Only [`Policy::Block`] edges apply backpressure; a cycle in the graph must contain at least
 //! one non-blocking edge (enforced by [`crate::topology`]).
 
+use crate::sync::{Arc, AtomicU64, Mutex, MutexGuard, Ordering};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -80,7 +79,7 @@ struct Shared<T> {
     cap: usize,
     policy: Policy,
     /// Wakes the consumer. Shared by all inbound edges of one node.
-    wake: Arc<Notify>,
+    wake: std::sync::Arc<Notify>,
     space: Notify,
     stats: EdgeStats,
 }
@@ -124,7 +123,7 @@ pub struct EdgeHandle<T> {
 pub fn edge<T>(
     cap: usize,
     policy: Policy,
-    wake: Arc<Notify>,
+    wake: std::sync::Arc<Notify>,
 ) -> (EdgeTx<T>, EdgeRx<T>, EdgeHandle<T>) {
     let cap = if matches!(policy, Policy::Latest) {
         1
@@ -332,7 +331,7 @@ mod tests {
     use super::*;
 
     fn new<T>(cap: usize, policy: Policy) -> (EdgeTx<T>, EdgeRx<T>, EdgeHandle<T>) {
-        edge(cap, policy, Arc::new(Notify::new()))
+        edge(cap, policy, std::sync::Arc::new(Notify::new()))
     }
 
     #[tokio::test(start_paused = true)]
