@@ -218,6 +218,11 @@ impl SessionReducer {
                 start_us,
                 end_us,
             } => self.on_utterance(&track_id, text, start_us, end_us),
+            Event::AudioTurn {
+                track_id,
+                start_us,
+                end_us,
+            } => self.on_audio_turn(&track_id, start_us, end_us),
             Event::MediaGap {
                 track_id,
                 from_seq,

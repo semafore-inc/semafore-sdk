@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from . import _native
 from ._schema import parameters_schema
-from .models import Model, Speech
+from .models import Model, Realtime, Speech
 from .vad import Vad
 
 __all__ = ["Agent", "Change", "Context", "Models", "TaskContext", "Utterance"]
@@ -210,18 +210,27 @@ class Agent:
         models: Mapping[str, Model] | None = None,
         speech: Speech | None = None,
         vad: Vad | None = None,
+        realtime: Realtime | None = None,
     ) -> None:
         """Creates an agent; register tools, handlers and tasks before running it.
 
         With ``speech``, replies are spoken to clients that negotiate ``audio.output``. ``vad``
         detects speech on microphone tracks; the default energy detector needs no model but
         takes any steady sound for speech (see :func:`semafore.vad.silero`).
+
+        With ``realtime``, a realtime duplex model answers every turn: it hears each utterance
+        and speaks the reply, and ``model``, ``speech`` and any transcriber are not used for
+        turns. Turn taking (speech detection, echo cancellation, barge-in) stays with the
+        runtime.
         """
+        if realtime is not None and speech is not None:
+            raise ValueError("give either speech or realtime: a realtime model speaks itself")
         self.name = name
         self.instructions = instructions
         self.models = Models(fast=model, slow=slow or model, extra=dict(models or {}))
         self.speech = speech
         self.vad = vad
+        self.realtime = realtime
         self._tools: dict[str, _Tool] = {}
         self._handlers: list[tuple[str, Handler]] = []
         self._tasks: dict[str, TaskFn] = {}
@@ -318,6 +327,7 @@ class Agent:
             self._transcriber is not None,
             self.speech._native if self.speech is not None else None,
             self.vad._native if self.vad is not None else None,
+            self.realtime._native if self.realtime is not None else None,
         )
 
     async def _transcribe(

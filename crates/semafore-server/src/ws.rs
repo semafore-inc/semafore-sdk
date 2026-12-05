@@ -7,7 +7,7 @@
 //! own session ID and uses epoch 1.
 
 use crate::audio::MediaPacket;
-use crate::driver::{SessionExit, SessionOptions, start_session_with_speech};
+use crate::driver::{SessionExit, SessionModels, SessionOptions, start_session_with_models};
 use crate::hooks::AgentHooks;
 use axum::Router;
 use axum::extract::State;
@@ -23,7 +23,7 @@ use semafore_core::protocol::{
     PROTOCOL_VERSION, RetryScope, RuntimeError, ServerFrame, ServerMessage, Supported, negotiate,
 };
 use semafore_core::reducer::{Event, SessionConfig};
-use semafore_models::{ChatModel, SpeechModel};
+use semafore_models::{ChatModel, RealtimeModel, SpeechModel};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -45,6 +45,8 @@ pub struct Runtime {
     pub hooks: Arc<dyn AgentHooks>,
     /// Speaks replies when a client negotiates `audio.output`. Set with [`Runtime::with_speech`].
     pub speech: Option<Arc<dyn SpeechModel>>,
+    /// Answers every turn when set (realtime duplex). Set with [`Runtime::with_realtime`].
+    pub realtime: Option<Arc<dyn RealtimeModel>>,
     pub supported: Supported,
     /// Deployed revision, reported in `runtime.welcome`.
     pub revision: Option<String>,
@@ -60,6 +62,7 @@ impl Runtime {
             model,
             hooks,
             speech: None,
+            realtime: None,
             supported: Supported {
                 versions: vec![PROTOCOL_VERSION.to_owned()],
                 features: options
@@ -83,6 +86,17 @@ impl Runtime {
     /// Speaks replies with `speech` and offers `audio.output`.
     pub fn with_speech(mut self, speech: Arc<dyn SpeechModel>) -> Self {
         self.speech = Some(speech);
+        self.offer_audio_output()
+    }
+
+    /// Answers turns with a realtime duplex model (it hears utterances and speaks the reply) and
+    /// offers `audio.output`. Typed turns still work; the chat and speech models are not used.
+    pub fn with_realtime(mut self, realtime: Arc<dyn RealtimeModel>) -> Self {
+        self.realtime = Some(realtime);
+        self.offer_audio_output()
+    }
+
+    fn offer_audio_output(mut self) -> Self {
         if !self
             .supported
             .features
@@ -100,12 +114,15 @@ impl Runtime {
     /// client also negotiated `audio.opus` (at the model's rate, or 48 kHz when Opus cannot run
     /// at it), PCM at the model's rate otherwise.
     fn audio_output(&self, features: &[String]) -> Option<AudioOutputFormat> {
-        let speech = self.speech.as_ref()?;
+        let rate = match (&self.realtime, &self.speech) {
+            (Some(rt), _) => rt.format().output_rate,
+            (None, Some(speech)) => speech.format().sample_rate,
+            (None, None) => return None,
+        };
         let has = |name: &str| features.iter().any(|f| f == name);
         if !has(FEATURE_AUDIO_OUTPUT) {
             return None;
         }
-        let rate = speech.format().sample_rate;
         let (codec, sample_rate) = if has(FEATURE_AUDIO_OPUS) {
             let rate = if OPUS_SAMPLE_RATES.contains(&rate) {
                 rate
@@ -239,8 +256,12 @@ async fn run_socket(rt: Arc<Runtime>, socket: WebSocket, session_id: String, epo
         .features
         .iter()
         .any(|f| f == FEATURE_AUDIO_INPUT);
-    let mut session =
-        start_session_with_speech(opts, rt.model.clone(), rt.speech.clone(), rt.hooks.clone());
+    let models = SessionModels {
+        chat: rt.model.clone(),
+        speech: rt.speech.clone(),
+        realtime: rt.realtime.clone(),
+    };
+    let mut session = start_session_with_models(opts, models, rt.hooks.clone());
     tracing::info!(session_id, epoch, "session attached");
 
     loop {

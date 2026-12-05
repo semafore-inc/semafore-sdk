@@ -90,7 +90,7 @@ impl OutputPlan {
         }
     }
 
-    fn encoder(&self) -> Result<OutputEncoder, String> {
+    pub(crate) fn encoder(&self) -> Result<OutputEncoder, String> {
         let resampler =
             (self.source_rate != self.rate).then(|| Resampler::new(self.source_rate, self.rate));
         let codec = match self.codec {
@@ -119,7 +119,7 @@ fn nearest_opus_frame(ms: u32) -> u32 {
 }
 
 /// Cuts a generation's speech into frame payloads in the wire codec.
-struct OutputEncoder {
+pub(crate) struct OutputEncoder {
     resampler: Option<Resampler>,
     codec: Codec,
     frame_samples: usize,
@@ -133,7 +133,7 @@ enum Codec {
 
 impl OutputEncoder {
     /// Adds model samples and returns every complete frame payload.
-    fn push(&mut self, samples: &[i16]) -> Vec<Vec<u8>> {
+    pub(crate) fn push(&mut self, samples: &[i16]) -> Vec<Vec<u8>> {
         let samples = match &mut self.resampler {
             Some(r) => {
                 let f: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
@@ -160,7 +160,7 @@ impl OutputEncoder {
     }
 
     /// Ends a chunk: the partial frame left over, if any (Opus pads it with silence).
-    fn finish(&mut self) -> Option<Vec<u8>> {
+    pub(crate) fn finish(&mut self) -> Option<Vec<u8>> {
         match &mut self.codec {
             Codec::Pcm(pending) => {
                 (!pending.is_empty()).then(|| pcm_bytes(&std::mem::take(pending)))

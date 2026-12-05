@@ -24,6 +24,7 @@ use semafore_media::pcm::{AudioFormat, AudioFrame, f32_to_i16};
 use semafore_media::resample::Resampler;
 use semafore_media::turn::{TurnConfig, TurnDetector, TurnEvent};
 use semafore_media::vad::{EnergyVad, EnergyVadConfig, Vad, VadFramer};
+use semafore_models::RealtimeCommand;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -163,6 +164,16 @@ pub(crate) struct TrackTask {
     pub cancel: CancellationToken,
     /// Spoken output to cancel, when the session speaks.
     pub echo: Option<EchoTap>,
+    /// With a realtime model, utterances go to it as audio instead of to the transcriber.
+    pub realtime: Option<RealtimeSink>,
+}
+
+/// Where a realtime session takes user audio.
+#[derive(Clone)]
+pub(crate) struct RealtimeSink {
+    pub commands: mpsc::Sender<RealtimeCommand>,
+    /// The model's input rate.
+    pub rate: u32,
 }
 
 impl TrackTask {
@@ -272,6 +283,15 @@ impl TrackTask {
             TurnEvent::SpeechEnded {
                 start_us, end_us, ..
             } => {
+                if let Some(sink) = &self.realtime {
+                    let samples = self.utterance(state, start_us, end_us);
+                    let ended = Event::Speech {
+                        track_id: self.track.track_id.clone(),
+                        signal: SpeechSignal::Ended { start_us, end_us },
+                    };
+                    let _ = self.inbox.send(ended).await;
+                    return self.hear(sink, samples, start_us, end_us).await;
+                }
                 self.transcribe(state, start_us, end_us);
                 SpeechSignal::Ended { start_us, end_us }
             }
@@ -283,10 +303,33 @@ impl TrackTask {
         let _ = self.inbox.send(event).await;
     }
 
+    /// The utterance as analysis-rate samples, pre-roll included.
+    fn utterance(&self, state: &TrackState, start_us: u64, end_us: u64) -> Vec<f32> {
+        let from = us_to_samples(start_us).saturating_sub(state.preroll as u64);
+        state.buffer.range(from, us_to_samples(end_us))
+    }
+
+    /// Gives the utterance to the realtime model, then starts the turn that answers it. The
+    /// audio is queued on the model's connection before the turn's reply is requested.
+    async fn hear(&self, sink: &RealtimeSink, mut samples: Vec<f32>, start_us: u64, end_us: u64) {
+        if sink.rate != ANALYSIS_RATE {
+            samples = Resampler::new(ANALYSIS_RATE, sink.rate).process(&samples);
+        }
+        let audio = RealtimeCommand::UserAudio(f32_to_i16(&samples));
+        if sink.commands.send(audio).await.is_err() {
+            return;
+        }
+        let turn = Event::AudioTurn {
+            track_id: self.track.track_id.clone(),
+            start_us,
+            end_us,
+        };
+        let _ = self.inbox.send(turn).await;
+    }
+
     /// Hands the utterance to the agent's transcriber without blocking detection.
     fn transcribe(&self, state: &TrackState, start_us: u64, end_us: u64) {
-        let from = us_to_samples(start_us).saturating_sub(state.preroll as u64);
-        let samples = f32_to_i16(&state.buffer.range(from, us_to_samples(end_us)));
+        let samples = f32_to_i16(&self.utterance(state, start_us, end_us));
         let utterance = Utterance {
             track_id: self.track.track_id.clone(),
             sample_rate: ANALYSIS_RATE,

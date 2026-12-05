@@ -15,8 +15,9 @@ use pyo3::prelude::*;
 use semafore_core::reducer::TaskSpec;
 use semafore_core::testing::{Transcript, run_transcript as run_core_transcript};
 use semafore_models::{
-    ChatMessage, ChatModel, ChatRequest, FakeModel, FakeSpeech, FakeStep, ModelEvent,
-    OpenAiCompatible, OpenAiSpeech, SpeechModel,
+    ChatMessage, ChatModel, ChatRequest, FakeModel, FakeRealtime, FakeReply, FakeSpeech, FakeStep,
+    GeminiLive, ModelEvent, OpenAiCompatible, OpenAiRealtime, OpenAiSpeech, RealtimeFormat,
+    RealtimeModel, SpeechModel, ToolCall, VllmOmni,
 };
 use semafore_server::{Runtime, SessionHandle};
 use serde_json::Value;
@@ -227,6 +228,157 @@ impl PySpeech {
     }
 }
 
+/// A realtime duplex model: hears utterances and speaks replies itself.
+#[pyclass(name = "Realtime", module = "semafore._native", frozen)]
+pub struct PyRealtime {
+    inner: Arc<dyn RealtimeModel>,
+    voice: Option<String>,
+}
+
+#[pymethods]
+impl PyRealtime {
+    /// OpenAI Realtime over WebSocket. The key is read from the named environment variable
+    /// inside Rust; `transcribe_model=None` turns user transcripts off.
+    #[staticmethod]
+    #[pyo3(signature = (model, url, api_key_env=None, voice=None, transcribe_model=None))]
+    fn openai(
+        model: String,
+        url: String,
+        api_key_env: Option<String>,
+        voice: Option<String>,
+        transcribe_model: Option<String>,
+    ) -> PyResult<Self> {
+        if !(url.starts_with("wss://") || url.starts_with("ws://")) {
+            return Err(value_err("url must start with wss:// or ws://"));
+        }
+        let key = api_key_env.and_then(|env| std::env::var(env).ok());
+        let mut inner = OpenAiRealtime::new(model, url, key);
+        inner.transcribe_model = transcribe_model;
+        Ok(Self {
+            inner: Arc::new(inner),
+            voice,
+        })
+    }
+
+    /// Gemini Live (Gemini Developer API) over WebSocket. The key is read from the named
+    /// environment variable inside Rust and sent in `x-goog-api-key`.
+    #[staticmethod]
+    #[pyo3(signature = (model, url, api_key_env=None, voice=None, transcripts=true))]
+    fn gemini(
+        model: String,
+        url: String,
+        api_key_env: Option<String>,
+        voice: Option<String>,
+        transcripts: bool,
+    ) -> PyResult<Self> {
+        if !(url.starts_with("wss://") || url.starts_with("ws://")) {
+            return Err(value_err("url must start with wss:// or ws://"));
+        }
+        let key = api_key_env.and_then(|env| std::env::var(env).ok());
+        let mut inner = GeminiLive::new(model, url, key);
+        inner.transcripts = transcripts;
+        Ok(Self {
+            inner: Arc::new(inner),
+            voice,
+        })
+    }
+
+    /// Semafore's vLLM-Omni engine over its duplex WebSocket, pinned to an immutable
+    /// `engine_revision`. An optional bearer key is read from the named environment variable.
+    #[staticmethod]
+    #[pyo3(signature = (model, url, engine_revision, api_key_env=None, voice=None, ref_audio=None, input_rate=16000, output_rate=24000, truncate=true, tool_calls=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn vllm_omni(
+        model: String,
+        url: String,
+        engine_revision: String,
+        api_key_env: Option<String>,
+        voice: Option<String>,
+        ref_audio: Option<String>,
+        input_rate: u32,
+        output_rate: u32,
+        truncate: bool,
+        tool_calls: bool,
+    ) -> PyResult<Self> {
+        if input_rate == 0 || output_rate == 0 {
+            return Err(value_err("audio rates must be positive"));
+        }
+        let key = api_key_env.and_then(|env| std::env::var(env).ok());
+        let mut inner = VllmOmni::new(model, url, engine_revision, key)
+            .map_err(|e| value_err(e.to_string()))?;
+        inner.format = RealtimeFormat {
+            input_rate,
+            output_rate,
+        };
+        inner.caps.truncate = truncate;
+        inner.caps.tool_calls = tool_calls;
+        inner.ref_audio = ref_audio;
+        Ok(Self {
+            inner: Arc::new(inner),
+            voice,
+        })
+    }
+
+    /// A scripted model for tests: `replies_json` is a list of `{"kind": "say", "text",
+    /// "ms_per_word"}`, `{"kind": "tool_call", "id", "name", "arguments"}` or
+    /// `{"kind": "fail", "reason"}`; after the script every reply says "ok".
+    #[staticmethod]
+    fn fake(replies_json: String) -> PyResult<Self> {
+        let raw: Vec<serde_json::Value> = serde_json::from_str(&replies_json).map_err(value_err)?;
+        let replies = raw.iter().map(fake_reply).collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            inner: Arc::new(FakeRealtime::new(replies)),
+            voice: None,
+        })
+    }
+
+    #[getter]
+    fn name(&self) -> String {
+        self.inner.name().to_owned()
+    }
+
+    #[getter]
+    fn input_rate(&self) -> u32 {
+        self.inner.format().input_rate
+    }
+
+    #[getter]
+    fn output_rate(&self) -> u32 {
+        self.inner.format().output_rate
+    }
+}
+
+fn fake_reply(v: &serde_json::Value) -> PyResult<FakeReply> {
+    let text = |k: &str| {
+        v.get(k)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    match text("kind").as_deref() {
+        Some("say") => Ok(FakeReply::Say {
+            text: text("text").ok_or_else(|| value_err("say needs text"))?,
+            ms_per_word: v
+                .get("ms_per_word")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(Ok(100), u32::try_from)
+                .map_err(value_err)?,
+        }),
+        Some("tool_call") => Ok(FakeReply::Call(ToolCall {
+            id: text("id").unwrap_or_else(|| "call_1".into()),
+            name: text("name").ok_or_else(|| value_err("tool_call needs name"))?,
+            arguments: v
+                .get("arguments")
+                .map_or_else(|| "{}".to_owned(), serde_json::Value::to_string),
+        })),
+        Some("fail") => Ok(FakeReply::Fail(
+            text("reason").unwrap_or_else(|| "failed".into()),
+        )),
+        other => Err(value_err(format!(
+            "unknown fake realtime reply kind {other:?}"
+        ))),
+    }
+}
+
 /// A speech detector for input audio tracks.
 #[pyclass(name = "Vad", module = "semafore._native", frozen)]
 pub struct PyVad {
@@ -254,6 +406,7 @@ impl PyVad {
 pub struct PyAgentSpec {
     model: Arc<dyn ChatModel>,
     speech: Option<Arc<dyn SpeechModel>>,
+    realtime: Option<(Arc<dyn RealtimeModel>, Option<String>)>,
     vad: Option<semafore_media::silero::SileroModel>,
     hooks: Arc<PyHooks>,
     revision: Option<String>,
@@ -264,7 +417,7 @@ impl PyAgentSpec {
     /// `agent` provides the coroutines `_call_tool`, `_on_change` and `_run_task`;
     /// `tools_json` is a list of `{"name", "description", "parameters"}`.
     #[new]
-    #[pyo3(signature = (model, agent, event_loop, system_prompt, tools_json, watched, revision=None, transcriber=false, speech=None, vad=None))]
+    #[pyo3(signature = (model, agent, event_loop, system_prompt, tools_json, watched, revision=None, transcriber=false, speech=None, vad=None, realtime=None))]
     // Mirrors the keyword call in `Agent._spec`; a wrapper struct would only move the list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -278,6 +431,7 @@ impl PyAgentSpec {
         transcriber: bool,
         speech: Option<&PySpeech>,
         vad: Option<&PyVad>,
+        realtime: Option<&PyRealtime>,
     ) -> PyResult<Self> {
         let tools = serde_json::from_str(&tools_json).map_err(value_err)?;
         let hooks = PyHooks::new(
@@ -291,6 +445,7 @@ impl PyAgentSpec {
         Ok(Self {
             model: model.inner.clone(),
             speech: speech.map(|s| s.inner.clone()),
+            realtime: realtime.map(|r| (r.inner.clone(), r.voice.clone())),
             vad: vad.map(|v| v.silero.clone()),
             hooks: Arc::new(hooks),
             revision,
@@ -352,6 +507,12 @@ impl PyServer {
         runtime.revision = spec.revision.clone();
         if let Some(speech) = &spec.speech {
             runtime = runtime.with_speech(speech.clone());
+        }
+        if let Some((realtime, voice)) = &spec.realtime {
+            runtime = runtime.with_realtime(realtime.clone());
+            if voice.is_some() {
+                runtime.options.speech.voice = voice.clone();
+            }
         }
         if let Some(silero) = &spec.vad {
             runtime.options.audio = runtime.options.audio.clone().with_silero(silero.clone());
@@ -429,6 +590,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_class::<PyModel>()?;
     m.add_class::<PySpeech>()?;
+    m.add_class::<PyRealtime>()?;
     m.add_class::<PyVad>()?;
     m.add_class::<PySession>()?;
     m.add_class::<PyAgentSpec>()?;

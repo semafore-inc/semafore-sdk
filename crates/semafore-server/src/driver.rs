@@ -5,7 +5,8 @@
 //! Model streams, tool calls, task runners and change handlers run as separate tokio tasks and
 //! report back through the inbox, so a slow handler never delays an interrupt.
 
-use crate::audio::{AudioOptions, EchoTap, MediaPacket, TrackTask};
+use crate::audio::{AudioOptions, EchoTap, MediaPacket, RealtimeSink, TrackTask};
+use crate::duplex::{self, DuplexOptions, DuplexOutput};
 use crate::hooks::{AgentHooks, Change, SessionHandle, TaskRun, key_matches};
 use crate::speech::{OutputPlan, Playout, SpeakJob, Speaker, SpeechOptions};
 use semafore_core::context::Key;
@@ -17,7 +18,8 @@ use semafore_core::reducer::{AudioTrack, Effect, Event, SessionConfig, SessionRe
 use semafore_core::task::{TaskId, task_wire_id};
 use semafore_media::segment::{SegmentConfig, Segmenter};
 use semafore_models::{
-    ChatMessage, ChatModel, ChatRequest, ModelError, ModelEvent, Role, SpeechModel, ToolSpec,
+    ChatMessage, ChatModel, ChatRequest, ModelError, ModelEvent, RealtimeCapabilities,
+    RealtimeCommand, RealtimeEvent, RealtimeModel, RealtimeSetup, Role, SpeechModel, ToolSpec,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -49,6 +51,8 @@ pub struct SessionOptions {
     pub audio: AudioOptions,
     /// Spoken output (with `audio.output` and a speech model).
     pub speech: SpeechOptions,
+    /// Replies from a realtime model.
+    pub duplex: DuplexOptions,
 }
 
 impl SessionOptions {
@@ -63,6 +67,7 @@ impl SessionOptions {
             max_context_chars: 2000,
             audio: AudioOptions::default(),
             speech: SpeechOptions::default(),
+            duplex: DuplexOptions::default(),
         }
     }
 }
@@ -121,6 +126,38 @@ pub fn start_session_with_speech(
     speech: Option<Arc<dyn SpeechModel>>,
     hooks: Arc<dyn AgentHooks>,
 ) -> Session {
+    let models = SessionModels {
+        chat: model,
+        speech,
+        realtime: None,
+    };
+    start_session_with_models(opts, models, hooks)
+}
+
+/// The models one session uses.
+#[derive(Clone)]
+pub struct SessionModels {
+    /// Answers turns unless a realtime model does.
+    pub chat: Arc<dyn ChatModel>,
+    /// Speaks chat replies when `audio.output` is negotiated.
+    pub speech: Option<Arc<dyn SpeechModel>>,
+    /// Hears utterances and speaks replies itself; when set it answers every turn, and the
+    /// transcriber and speech model are not used.
+    pub realtime: Option<Arc<dyn RealtimeModel>>,
+}
+
+/// Starts a session with the given models.
+pub fn start_session_with_models(
+    opts: SessionOptions,
+    models: SessionModels,
+    hooks: Arc<dyn AgentHooks>,
+) -> Session {
+    let SessionModels {
+        chat: model,
+        speech,
+        realtime,
+    } = models;
+    let speech = speech.filter(|_| realtime.is_none());
     let (events_tx, events_rx) = mpsc::channel(opts.inbox_capacity);
     let (media_out_tx, media_out_rx) = mpsc::channel(opts.speech.queue.max(1));
     let (frames_tx, frames_rx) = mpsc::channel(opts.outbound_capacity);
@@ -132,13 +169,13 @@ pub fn start_session_with_speech(
     // Speak only with both a model and a negotiated format.
     let speech = speech.filter(|_| reducer.audio_output().is_some());
     let max_frame = opts.config.limits.max_control_frame_bytes as usize;
-    let speech_plan = match (reducer.audio_output(), &speech) {
-        (Some(format), Some(model)) => Some(OutputPlan::new(
-            &opts.speech,
-            model.format().sample_rate,
-            format,
-            max_frame,
-        )),
+    let source_rate = match (&speech, &realtime) {
+        (_, Some(rt)) => Some(rt.format().output_rate),
+        (Some(model), None) => Some(model.format().sample_rate),
+        (None, None) => None,
+    };
+    let speech_plan = match (reducer.audio_output(), source_rate) {
+        (Some(format), Some(rate)) => Some(OutputPlan::new(&opts.speech, rate, format, max_frame)),
         _ => None,
     };
     let playback = opts
@@ -153,11 +190,35 @@ pub fn start_session_with_speech(
         .features
         .iter()
         .any(|f| f == FEATURE_AUDIO_INPUT);
-    let playout = match (reducer.audio_output(), &speech, &opts.audio.echo) {
-        (Some(format), Some(_), Some(_)) if hears => {
+    let speaks = speech.is_some() || realtime.is_some();
+    let playout = match (reducer.audio_output(), &opts.audio.echo) {
+        (Some(format), Some(_)) if hears && speaks => {
             Some(Playout::new(EchoTap::new(started), format))
         }
         _ => None,
+    };
+    let (duplex, rt_events) = match realtime {
+        Some(rt) => {
+            let instructions = render_system(&hooks.system_prompt(), &context, &opts);
+            let setup = RealtimeSetup {
+                instructions: instructions.clone(),
+                tools: hooks.tools(),
+                voice: opts.speech.voice.clone(),
+                audio_output: speech_plan.is_some(),
+            };
+            let (commands, events) =
+                duplex::open(rt.clone(), setup, opts.duplex.queue, root.clone());
+            let d = Duplex {
+                commands,
+                caps: rt.capabilities(),
+                input_rate: rt.format().input_rate,
+                outputs: HashMap::new(),
+                instructions,
+                down: None,
+            };
+            (Some(d), Some(events))
+        }
+        None => (None, None),
     };
     let driver = Driver {
         tools: hooks.tools(),
@@ -185,9 +246,10 @@ pub fn start_session_with_speech(
         speakers: HashMap::new(),
         media_out: media_out_tx,
         playout,
+        duplex,
         opts,
     };
-    let task = tokio::spawn(driver.run(events_rx, media_rx));
+    let task = tokio::spawn(driver.run(events_rx, media_rx, rt_events));
     Session {
         events: events_tx,
         frames: frames_rx,
@@ -208,6 +270,22 @@ struct HistoryEntry {
     generation: u64,
     message: ChatMessage,
 }
+
+/// A session's realtime model connection and its replies.
+struct Duplex {
+    commands: mpsc::Sender<RealtimeCommand>,
+    caps: RealtimeCapabilities,
+    input_rate: u32,
+    /// Replies by generation, kept after they end while they may still be playing.
+    outputs: HashMap<u64, DuplexOutput>,
+    /// Instructions the model has.
+    instructions: String,
+    /// Set once the connection is gone; later turns fail with it.
+    down: Option<String>,
+}
+
+/// Replies kept for truncation after they end.
+const KEPT_REPLIES: u64 = 4;
 
 struct Driver {
     reducer: SessionReducer,
@@ -241,6 +319,8 @@ struct Driver {
     media_out: mpsc::Sender<Vec<u8>>,
     /// Where sent output audio is expected to play, for echo cancellation.
     playout: Option<Playout>,
+    /// The realtime model, when it answers turns.
+    duplex: Option<Duplex>,
     tools: Vec<ToolSpec>,
     watched: Vec<String>,
     system_prompt: String,
@@ -252,6 +332,7 @@ impl Driver {
         mut self,
         mut events: mpsc::Receiver<Event>,
         mut media: mpsc::Receiver<MediaPacket>,
+        mut realtime: Option<mpsc::Receiver<RealtimeEvent>>,
     ) -> SessionExit {
         let welcome = self.reducer.welcome(self.now_ms());
         let mut exit = self.apply(welcome);
@@ -269,16 +350,30 @@ impl Driver {
                     Some(reject) => reject,
                     None => continue,
                 },
+                Some(ev) = recv_realtime(&mut realtime) => {
+                    for event in self.on_realtime(ev) {
+                        if exit.is_none() {
+                            exit = self.feed(event);
+                        }
+                    }
+                    continue;
+                }
                 _ = tick.tick() => Event::Tick,
             };
-            self.observe(&event);
-            let effects = self.reducer.handle(self.now_ms(), event);
-            exit = self.apply(effects);
-            self.live
-                .store(self.reducer.output_live(), Ordering::Release);
+            exit = self.feed(event);
         }
         self.root.cancel();
         exit.unwrap_or(SessionExit::Closed)
+    }
+
+    /// Runs one event through the reducer and executes its effects.
+    fn feed(&mut self, event: Event) -> Option<SessionExit> {
+        self.observe(&event);
+        let effects = self.reducer.handle(self.now_ms(), event);
+        let exit = self.apply(effects);
+        self.live
+            .store(self.reducer.output_live(), Ordering::Release);
+        exit
     }
 
     fn now_ms(&self) -> u64 {
@@ -313,6 +408,10 @@ impl Driver {
             handle: self.handle.clone(),
             cancel: self.root.clone(),
             echo: self.playout.as_ref().map(|p| p.tap.clone()),
+            realtime: self.duplex.as_ref().map(|d| RealtimeSink {
+                commands: d.commands.clone(),
+                rate: d.input_rate,
+            }),
         };
         tokio::spawn(task.run(rx));
     }
@@ -345,6 +444,13 @@ impl Driver {
                     }
                     self.partial.remove(&generation);
                     self.speakers.remove(&generation);
+                    if let Some(d) = self.duplex.as_mut()
+                        && let Some(o) = d.outputs.get_mut(&generation)
+                        && !o.cancelled
+                    {
+                        o.cancelled = true;
+                        d.command(RealtimeCommand::Cancel { tag: generation });
+                    }
                 }
                 Effect::Respond {
                     output_id,
@@ -416,6 +522,7 @@ impl Driver {
                     p.interrupted();
                 }
                 let heard = i.last_played_chunk_seq;
+                self.truncate_duplex(i.generation, heard);
                 if let Some(chunks) = self.partial.remove(&i.generation) {
                     let text = heard_text(&chunks, heard);
                     if !text.is_empty() {
@@ -482,6 +589,9 @@ impl Driver {
             .unwrap_or_else(|e| e.into_inner())
             .insert(key.clone(), value.clone());
         if let Some(text) = user_text(&key, &value) {
+            if let Some(d) = self.duplex.as_ref() {
+                d.command(RealtimeCommand::UserText(text.clone()));
+            }
             let generation = self.reducer.generation();
             self.push_history(generation, ChatMessage::new(Role::User, text));
         }
@@ -539,6 +649,9 @@ impl Driver {
     fn respond(&mut self, output_id: String, generation: u64) {
         let token = self.root.child_token();
         self.generations.insert(generation, token.clone());
+        if self.duplex.is_some() {
+            return self.respond_duplex(output_id, generation);
+        }
         let speaking = self.speech.clone().zip(self.speech_plan.clone());
         let segment = speaking.map(|(speech, plan)| {
             let (tx, rx) = mpsc::unbounded_channel();
@@ -575,29 +688,244 @@ impl Driver {
 
     /// The system prompt plus every context key that is not a conversation turn.
     fn render_system(&self) -> String {
-        let mut out = self.system_prompt.clone();
-        let context = self.context.read().unwrap_or_else(|e| e.into_inner());
-        let mut lines = Vec::new();
-        for (key, value) in context.iter() {
-            if user_text(key, value).is_some() {
-                continue;
-            }
-            let mut rendered = value.to_string();
-            if rendered.chars().count() > self.opts.max_context_chars {
-                rendered = rendered.chars().take(self.opts.max_context_chars).collect();
-                rendered.push('…');
-            }
-            lines.push(format!("- {key}: {rendered}"));
+        render_system(&self.system_prompt, &self.context, &self.opts)
+    }
+
+    /// Asks the realtime model for the reply of `generation`.
+    fn respond_duplex(&mut self, output_id: String, generation: u64) {
+        let instructions = self.render_system();
+        let plan = self.speech_plan.clone();
+        let chunk_ms = self.opts.duplex.chunk_ms;
+        let Some(d) = self.duplex.as_mut() else {
+            return;
+        };
+        d.outputs
+            .retain(|g, _| g.saturating_add(KEPT_REPLIES) > generation);
+        d.outputs.insert(
+            generation,
+            DuplexOutput::new(output_id.clone(), generation, plan.as_ref(), chunk_ms),
+        );
+        if let Some(reason) = d.down.clone() {
+            let failed = Event::OutputFailed {
+                output_id,
+                generation,
+                reason,
+            };
+            let _ = self.inbox.try_send(failed);
+            return;
         }
-        if !lines.is_empty() {
-            if !out.is_empty() {
-                out.push_str("\n\n");
+        if instructions != d.instructions {
+            d.command(RealtimeCommand::Instructions(instructions.clone()));
+            d.instructions = instructions;
+        }
+        d.command(RealtimeCommand::Respond { tag: generation });
+    }
+
+    /// Cuts the model's record of an interrupted reply to what the user heard.
+    fn truncate_duplex(&mut self, generation: u64, played: Option<u64>) {
+        let Some(d) = self.duplex.as_ref() else {
+            return;
+        };
+        if !d.caps.truncate {
+            return;
+        }
+        let Some(ms) = d
+            .outputs
+            .get(&generation)
+            .and_then(|o| o.heard_ms(played, Instant::now()))
+        else {
+            return;
+        };
+        d.command(RealtimeCommand::Truncate {
+            tag: generation,
+            played_ms: ms,
+        });
+    }
+
+    /// Turns a realtime model event into reducer events.
+    fn on_realtime(&mut self, event: RealtimeEvent) -> Vec<Event> {
+        let mut out = Vec::new();
+        let Some(d) = self.duplex.as_mut() else {
+            return out;
+        };
+        let now = Instant::now();
+        match event {
+            RealtimeEvent::InputTranscript(text) => {
+                let generation = self.reducer.generation();
+                self.push_history(generation, ChatMessage::new(Role::User, text));
             }
-            out.push_str("Current context:\n");
-            out.push_str(&lines.join("\n"));
+            RealtimeEvent::Text { tag, text } => {
+                if let Some(o) = d.reply(tag) {
+                    o.text(text, &mut out);
+                }
+            }
+            RealtimeEvent::Audio { tag, samples } => {
+                if let Some(o) = d.reply(tag) {
+                    o.audio(&samples, now, &mut out);
+                }
+            }
+            RealtimeEvent::ToolCall { tag, call } => {
+                if let Some(o) = d.reply(tag) {
+                    o.calls.push(call);
+                }
+            }
+            RealtimeEvent::Done { tag } => {
+                let max_rounds = self.opts.max_tool_rounds;
+                let Some(o) = d.reply(tag) else {
+                    return out;
+                };
+                if o.calls.is_empty() {
+                    o.round_done(true, &mut out);
+                    out.push(Event::OutputDone {
+                        output_id: o.output_id.clone(),
+                        generation: tag,
+                    });
+                    return out;
+                }
+                o.rounds += 1;
+                if o.rounds >= max_rounds {
+                    o.round_done(true, &mut out);
+                    out.push(Event::OutputFailed {
+                        output_id: o.output_id.clone(),
+                        generation: tag,
+                        reason: format!("exceeded {max_rounds} tool rounds"),
+                    });
+                    return out;
+                }
+                o.round_done(false, &mut out);
+                let calls = std::mem::take(&mut o.calls);
+                let commands = d.commands.clone();
+                let token = self.generations.get(&tag).cloned();
+                self.run_tools(tag, calls, commands, token);
+            }
+            RealtimeEvent::Failed { tag, reason } => {
+                if let Some(o) = d.reply(tag) {
+                    o.round_done(true, &mut out);
+                    out.push(Event::OutputFailed {
+                        output_id: o.output_id.clone(),
+                        generation: tag,
+                        reason,
+                    });
+                }
+            }
+            RealtimeEvent::Closed { reason } => {
+                tracing::warn!(reason, "realtime model connection closed");
+                let reason = format!("realtime model unavailable: {reason}");
+                for o in d.outputs.values_mut().filter(|o| !o.cancelled) {
+                    o.cancelled = true;
+                    o.round_done(true, &mut out);
+                    out.push(Event::OutputFailed {
+                        output_id: o.output_id.clone(),
+                        generation: o.generation,
+                        reason: reason.clone(),
+                    });
+                }
+                d.down = Some(reason);
+            }
         }
         out
     }
+
+    /// Runs one round's tool calls, returns their results and asks for the rest of the reply.
+    fn run_tools(
+        &self,
+        tag: u64,
+        calls: Vec<semafore_models::ToolCall>,
+        commands: mpsc::Sender<RealtimeCommand>,
+        token: Option<CancellationToken>,
+    ) {
+        let Some(token) = token else {
+            return;
+        };
+        let hooks = self.hooks.clone();
+        let handle = self.handle.clone();
+        tokio::spawn(async move {
+            for call in calls {
+                let id = call.id.clone();
+                let fut = hooks.call_tool(call, handle.clone());
+                let result = tokio::select! {
+                    _ = token.cancelled() => return,
+                    r = fut => r,
+                };
+                let output = match result {
+                    Ok(Value::String(s)) => s,
+                    Ok(v) => v.to_string(),
+                    Err(e) => serde_json::json!({ "error": e }).to_string(),
+                };
+                let result = RealtimeCommand::ToolResult {
+                    call_id: id,
+                    output,
+                };
+                if token.is_cancelled() || commands.send(result).await.is_err() {
+                    return;
+                }
+            }
+            if !token.is_cancelled() {
+                let _ = commands.send(RealtimeCommand::Respond { tag }).await;
+            }
+        });
+    }
+}
+
+impl Duplex {
+    /// The reply of `tag`, unless it was cancelled.
+    fn reply(&mut self, tag: u64) -> Option<&mut DuplexOutput> {
+        self.outputs.get_mut(&tag).filter(|o| !o.cancelled)
+    }
+
+    /// Queues a command for the model. A full queue drops it, which fails the reply it was for
+    /// only through the model's own error.
+    fn command(&self, command: RealtimeCommand) {
+        if let Err(e) = self.commands.try_send(command) {
+            tracing::warn!(error = %e, "realtime command queue full or closed; command dropped");
+        }
+    }
+}
+
+async fn recv_realtime(rx: &mut Option<mpsc::Receiver<RealtimeEvent>>) -> Option<RealtimeEvent> {
+    match rx.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The system prompt plus every context key that is not a conversation turn.
+fn render_system(
+    system_prompt: &str,
+    context: &RwLock<BTreeMap<Key, Value>>,
+    opts: &SessionOptions,
+) -> String {
+    let mut out = system_prompt.to_owned();
+    let context = context.read().unwrap_or_else(|e| e.into_inner());
+    let mut lines = Vec::new();
+    for (key, value) in context.iter() {
+        if user_text(key, value).is_some() || is_audio_turn(value) {
+            continue;
+        }
+        let mut rendered = value.to_string();
+        if rendered.chars().count() > opts.max_context_chars {
+            rendered = rendered.chars().take(opts.max_context_chars).collect();
+            rendered.push('…');
+        }
+        lines.push(format!("- {key}: {rendered}"));
+    }
+    if !lines.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("Current context:\n");
+        out.push_str(&lines.join("\n"));
+    }
+    out
+}
+
+/// An audio-only user turn (`{"data": {"kind": "audio"}}`), which a realtime model heard.
+fn is_audio_turn(value: &Value) -> bool {
+    value
+        .get("data")
+        .and_then(|d| d.get("kind"))
+        .and_then(Value::as_str)
+        == Some("audio")
 }
 
 /// The text the client heard: every chunk, or the first `played` when playout is known.

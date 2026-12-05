@@ -8,7 +8,20 @@ from typing import Any
 
 from . import _native
 
-__all__ = ["Model", "Speech", "echo", "fake", "fake_speech", "openai_compatible", "openai_speech"]
+__all__ = [
+    "Model",
+    "Realtime",
+    "Speech",
+    "echo",
+    "fake",
+    "fake_realtime",
+    "fake_speech",
+    "gemini_live",
+    "openai_compatible",
+    "openai_realtime",
+    "openai_speech",
+    "vllm_omni",
+]
 
 
 class Model:
@@ -109,6 +122,133 @@ def openai_speech(
 def fake_speech(sample_rate: int = 16_000, ms_per_char: int = 10) -> Speech:
     """A deterministic tone, ``ms_per_char`` per character, for tests and offline work."""
     return Speech(_native.Speech.fake(sample_rate, ms_per_char))
+
+
+class Realtime:
+    """A realtime duplex model. Give one to ``Agent(realtime=...)`` to answer every turn with it.
+
+    The runtime still detects when the user has finished speaking and when they interrupt;
+    the model hears each utterance as audio and speaks the reply itself, so no transcriber
+    or speech model is needed. Typed turns work too, and clients that do not negotiate
+    ``audio.output`` get the reply as text.
+    """
+
+    def __init__(self, native: _native.Realtime) -> None:
+        """Wraps a native realtime model."""
+        self._native = native
+
+    @property
+    def name(self) -> str:
+        """The provider's model name."""
+        return self._native.name
+
+    @property
+    def input_rate(self) -> int:
+        """Rate of the mono 16-bit audio the model hears."""
+        return self._native.input_rate
+
+    @property
+    def output_rate(self) -> int:
+        """Rate of the mono 16-bit audio the model speaks."""
+        return self._native.output_rate
+
+    def __repr__(self) -> str:
+        """Shows the model name and rates."""
+        return f"Realtime({self.name!r}, {self.input_rate}/{self.output_rate} Hz)"
+
+
+def openai_realtime(
+    model: str = "gpt-realtime",
+    *,
+    voice: str | None = None,
+    url: str = "wss://api.openai.com/v1/realtime",
+    api_key_env: str | None = "OPENAI_API_KEY",
+    transcribe_model: str | None = "gpt-4o-mini-transcribe",
+) -> Realtime:
+    """OpenAI Realtime over WebSocket (24 kHz audio in and out).
+
+    The provider's own turn detection is turned off: the runtime commits each utterance and
+    asks for each reply. ``transcribe_model`` adds user transcripts to the conversation
+    history; ``None`` turns them off. The API key is read from ``api_key_env`` by the runtime
+    and is never held by Python.
+    """
+    return Realtime(_native.Realtime.openai(model, url, api_key_env, voice, transcribe_model))
+
+
+def gemini_live(
+    model: str = "gemini-4-live",
+    *,
+    voice: str | None = None,
+    url: str = (
+        "wss://generativelanguage.googleapis.com/ws/"
+        "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    ),
+    api_key_env: str | None = "GEMINI_API_KEY",
+    transcripts: bool = True,
+) -> Realtime:
+    """Gemini Live over WebSocket (16 kHz audio in, 24 kHz out).
+
+    Gemini's own activity detection is turned off: the runtime marks each utterance. Gemini
+    has no truncate message, so after an interruption the model keeps its full record of the
+    reply rather than only what the user heard. ``transcripts`` adds user and model
+    transcripts. The API key is read from ``api_key_env`` by the runtime and is never held by
+    Python.
+    """
+    return Realtime(_native.Realtime.gemini(model, url, api_key_env, voice, transcripts))
+
+
+def vllm_omni(
+    model: str,
+    url: str,
+    *,
+    engine_revision: str,
+    api_key_env: str | None = None,
+    voice: str | None = None,
+    ref_audio: str | None = None,
+    input_rate: int = 16000,
+    output_rate: int = 24000,
+    truncate: bool = True,
+    tool_calls: bool = False,
+) -> Realtime:
+    """Semafore's vLLM-Omni engine over its duplex WebSocket (``/v1/realtime?duplex=1``).
+
+    ``engine_revision`` pins the deployment and must be immutable (not ``latest``, ``main`` or
+    ``HEAD``). The engine's own turn taking is turned off: the runtime commits each utterance
+    and asks for each reply. A reply the user cut off is truncated in the engine's history at
+    the heard offset. The defaults fit MiniCPM-o (16 kHz in, 24 kHz out, truncate, no tools);
+    the rates the engine reports must match or the session is refused. ``ref_audio`` is a
+    ``data:audio/wav;base64,...`` voice prompt. An optional bearer key is read from
+    ``api_key_env`` by the runtime.
+    """
+    return Realtime(
+        _native.Realtime.vllm_omni(
+            model,
+            url,
+            engine_revision,
+            api_key_env,
+            voice,
+            ref_audio,
+            input_rate,
+            output_rate,
+            truncate,
+            tool_calls,
+        )
+    )
+
+
+def fake_realtime(replies: Iterable[Mapping[str, Any]] = ()) -> Realtime:
+    """A scripted realtime model for tests and offline work (24 kHz).
+
+    Replies are used in order, then every reply says "ok"::
+
+        fake_realtime([
+            {"kind": "tool_call", "name": "lookup", "arguments": {"q": "keys"}},
+            {"kind": "say", "text": "On the table.", "ms_per_word": 100},
+        ])
+
+    A ``say`` reply streams each word's transcript followed by ``ms_per_word`` of audio.
+    """
+    return Realtime(_native.Realtime.fake(json.dumps([dict(r) for r in replies])))
 
 
 def fake(scripts: Iterable[Iterable[Mapping[str, Any]]] | None = None) -> Model:

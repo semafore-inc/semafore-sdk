@@ -15,9 +15,14 @@ tokio.workspace = true
 tokio-util.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
+base64 = "0.22"
+tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "net", "io-util"] }
+tokio-tungstenite.workspace = true
+base64 = "0.22"
 
 [lints]
 workspace = true

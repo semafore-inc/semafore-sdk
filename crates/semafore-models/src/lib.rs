@@ -7,7 +7,8 @@
 //!
 //! S1 ships an OpenAI-compatible streaming chat provider (it also serves vLLM on Semafore) and a
 //! scripted [`FakeModel`] for deterministic tests. S2 adds speech synthesis: the [`SpeechModel`]
-//! trait, an OpenAI-compatible provider ([`OpenAiSpeech`]) and [`FakeSpeech`].
+//! trait, an OpenAI-compatible provider ([`OpenAiSpeech`]) and [`FakeSpeech`], and realtime duplex
+//! models ([`RealtimeModel`]): [`OpenAiRealtime`], [`GeminiLive`] and [`FakeRealtime`].
 
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -16,12 +17,23 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 mod fake;
+mod gemini_live;
 mod openai;
+mod openai_realtime;
+pub mod realtime;
 mod speech;
+mod vllm_omni;
 
 pub use fake::{FakeModel, FakeStep};
+pub use gemini_live::{GEMINI_INPUT_RATE, GEMINI_LIVE_URL, GEMINI_OUTPUT_RATE, GeminiLive};
 pub use openai::{OpenAiCompatible, SseParser};
+pub use openai_realtime::{OPENAI_REALTIME_RATE, OpenAiRealtime};
+pub use realtime::{
+    FakeRealtime, FakeReply, RealtimeCapabilities, RealtimeCommand, RealtimeConnection,
+    RealtimeEvent, RealtimeFormat, RealtimeModel, RealtimeSetup,
+};
 pub use speech::{FakeSpeech, OpenAiSpeech, PcmDecoder, SpeechFormat, SpeechModel, SpeechRequest};
+pub use vllm_omni::{VLLM_OMNI_INPUT_RATE, VLLM_OMNI_OUTPUT_RATE, VllmOmni};
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 

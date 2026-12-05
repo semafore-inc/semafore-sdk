@@ -2051,13 +2051,16 @@ dependencies = [
 name = "semafore-models"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "futures-util",
  "reqwest",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]

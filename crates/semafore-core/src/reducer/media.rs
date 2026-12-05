@@ -167,6 +167,19 @@ impl SessionReducer {
         self.new_turn();
     }
 
+    /// A turn heard directly by a realtime model: `obs.<track>` holds `{"kind": "audio"}`.
+    pub(super) fn on_audio_turn(&mut self, track_id: &str, start_us: u64, end_us: u64) {
+        if !self.audio_tracks.contains_key(track_id) || end_us <= start_us {
+            return;
+        }
+        let value = json!({
+            "data": {"kind": "audio"},
+            "speech": {"start_us": start_us, "end_us": end_us},
+        });
+        self.commit(format!("obs.{track_id}"), value);
+        self.new_turn();
+    }
+
     pub(super) fn on_media_gap(
         &mut self,
         track_id: String,

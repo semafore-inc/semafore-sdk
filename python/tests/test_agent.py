@@ -412,3 +412,86 @@ def test_speech_models_validate_their_format():
     assert s.sample_rate == 22_050 and s.name == "gpt-4o-mini-tts"
     with pytest.raises(ValueError):
         sf.models.openai_speech(api_key_env=None, sample_rate=0)
+
+
+def test_realtime_agent_speaks_and_runs_tools():
+    agent = sf.Agent(
+        "duplex",
+        sf.models.echo(),
+        instructions="Find things.",
+        realtime=sf.models.fake_realtime(
+            [
+                {"kind": "tool_call", "name": "lookup", "arguments": {"q": "keys"}},
+                {"kind": "say", "text": "On the table.", "ms_per_word": 100},
+            ]
+        ),
+    )
+    found: list[str] = []
+
+    @agent.tool
+    async def lookup(ctx: sf.Context, q: str) -> str:
+        """Find an object."""
+        found.append(q)
+        return f"a blue {q}"
+
+    assert agent.realtime is not None and agent.realtime.output_rate == 24_000
+
+    with serve_in_thread(agent) as url:
+
+        async def main():
+            async with await connect_agent(url, optional=("audio.output",)) as conn:
+                assert conn.audio_output["sample_rate"] == 24_000
+                conn.send_text("where are my keys")
+                text = ""
+                samples = 0
+                ended: set[int] = set()
+                last_chunk = None
+                while last_chunk is None or ended != set(range(1, last_chunk + 1)):
+                    frame = await asyncio.wait_for(conn.recv(), 5)
+                    assert frame is not None
+                    p = frame["payload"]
+                    if frame["type"] == "output.delta":
+                        text += p["text"]
+                    elif frame["type"] == "output.completed":
+                        last_chunk = p["last_chunk_seq"]
+                    elif frame["type"] == "output.audio":
+                        samples += len(p["pcm"]) // 2
+                        if p["last"]:
+                            ended.add(p["chunk_seq"])
+                    elif frame["type"] == "runtime.error":
+                        raise AssertionError(frame)
+                assert text == "On the table."
+                # Three words of 100 ms at 24 kHz.
+                assert samples == 3 * 2_400
+                assert found == ["keys"]
+
+        run(main())
+
+
+def test_realtime_models_validate_their_arguments():
+    r = sf.models.openai_realtime(api_key_env=None, voice="marin")
+    assert r.name == "gpt-realtime" and r.input_rate == 24_000
+    with pytest.raises(ValueError):
+        sf.models.openai_realtime(api_key_env=None, url="https://api.openai.com/v1/realtime")
+    with pytest.raises(ValueError):
+        sf.models.fake_realtime([{"kind": "sing"}])
+    g = sf.models.gemini_live(api_key_env=None, voice="Kore")
+    assert (g.name, g.input_rate, g.output_rate) == ("gemini-4-live", 16_000, 24_000)
+    with pytest.raises(ValueError):
+        sf.models.gemini_live(api_key_env=None, url="https://example.com")
+    v = sf.models.vllm_omni(
+        "openbmb/MiniCPM-o-4_5", "ws://127.0.0.1:8091/v1/realtime", engine_revision="0123abc"
+    )
+    assert (v.name, v.input_rate, v.output_rate) == ("openbmb/MiniCPM-o-4_5", 16_000, 24_000)
+    for revision in ("latest", "main", "HEAD", ""):
+        with pytest.raises(ValueError):
+            sf.models.vllm_omni("m", "ws://h/v1/realtime", engine_revision=revision)
+    with pytest.raises(ValueError):
+        sf.models.vllm_omni("m", "http://h/v1/realtime", engine_revision="0123abc")
+    with pytest.raises(ValueError):
+        sf.Agent(
+            "both",
+            sf.models.echo(),
+            speech=sf.models.fake_speech(),
+            realtime=sf.models.fake_realtime(),
+        )

@@ -103,6 +103,13 @@ pub enum Event {
         start_us: u64,
         end_us: u64,
     },
+    /// A complete utterance from an input audio track that a realtime model hears directly.
+    /// Starts a user turn without text; the observation records only the speech times.
+    AudioTurn {
+        track_id: String,
+        start_us: u64,
+        end_us: u64,
+    },
     /// Synthesized audio for chunk `chunk_seq` of `output_id` (`audio.output`), encoded in the
     /// negotiated output format: `s16le` bytes, or one Opus packet. `last` marks the chunk's
     /// final frame, which may be empty.
