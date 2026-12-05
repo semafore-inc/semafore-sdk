@@ -23,7 +23,7 @@ serde_json.workspace = true
 # test-util: `simulate` runs the driver on a paused clock.
 tokio = { workspace = true, features = ["net", "test-util"] }
 tokio-util.workspace = true
-tokio-tungstenite.workspace = true
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 futures-util.workspace = true
 pyo3 = { version = "0.30", features = ["abi3-py311"] }
 pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
