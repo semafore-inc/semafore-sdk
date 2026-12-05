@@ -30,6 +30,10 @@ pub struct SessionOverrides {
     pub attachment_epoch: Option<u64>,
     pub max_background_tasks: Option<u32>,
     pub command_window_ttl_ms: Option<u64>,
+    /// Negotiated features. Defaults to the runtime's base features.
+    pub features: Option<Vec<String>>,
+    /// Spoken-output format, used when `audio.output` is negotiated.
+    pub audio_output: Option<semafore_protocol::AudioOutputFormat>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,6 +47,9 @@ pub struct Step {
     /// Ordered effect kinds this step must produce (`respond`, `start_task`, ...).
     #[serde(default)]
     pub expect_effects: Option<Vec<String>>,
+    /// Per sent frame, an object the frame's `payload` must contain (`null` skips a frame).
+    #[serde(default)]
+    pub expect_payloads: Option<Vec<serde_json::Value>>,
 }
 
 /// Everything a run produced, for further assertions.
@@ -60,6 +67,9 @@ pub fn effect_kind(e: &Effect) -> &'static str {
         Effect::StartTask { .. } => "start_task",
         Effect::CancelTask { .. } => "cancel_task",
         Effect::ContextChanged { .. } => "context_changed",
+        Effect::OpenAudioTrack(_) => "open_audio_track",
+        Effect::CloseAudioTrack { .. } => "close_audio_track",
+        Effect::SendMedia(_) => "send_media",
     }
 }
 
@@ -80,6 +90,10 @@ pub fn run_transcript(t: &Transcript) -> Result<Run, String> {
     if let Some(ttl) = t.session.command_window_ttl_ms {
         cfg.command_window_ttl_ms = ttl;
     }
+    if let Some(features) = &t.session.features {
+        cfg.features = features.clone();
+    }
+    cfg.audio_output = t.session.audio_output.clone();
     let mut reducer = SessionReducer::new(cfg, 0);
     let mut checker = InvariantChecker::default();
     let mut run = Run::default();
@@ -91,11 +105,14 @@ pub fn run_transcript(t: &Transcript) -> Result<Run, String> {
     for (i, step) in t.steps.iter().enumerate() {
         let effects = reducer.handle(step.at_ms, step.event.clone());
         let mut sent = Vec::new();
+        let mut payloads = Vec::new();
         let mut kinds = Vec::new();
         for e in &effects {
             checker.observe(e, reducer.generation())?;
             if let Effect::Send(f) = e {
                 sent.push(f.body.type_name().to_owned());
+                let wire = serde_json::to_value(f).map_err(|e| e.to_string())?;
+                payloads.push(wire.get("payload").cloned().unwrap_or_default());
             } else {
                 kinds.push(effect_kind(e).to_owned());
             }
@@ -116,11 +133,40 @@ pub fn run_transcript(t: &Transcript) -> Result<Run, String> {
                 t.name
             ));
         }
+        if let Some(expect) = &step.expect_payloads {
+            if expect.len() > payloads.len() {
+                return Err(format!(
+                    "{}: step {i}: {} payload checks for {} sent frames",
+                    t.name,
+                    expect.len(),
+                    payloads.len()
+                ));
+            }
+            for (j, (want, got)) in expect.iter().zip(&payloads).enumerate() {
+                if !want.is_null() && !contains(got, want) {
+                    return Err(format!(
+                        "{}: step {i}: frame {j} payload {got} does not contain {want}",
+                        t.name
+                    ));
+                }
+            }
+        }
         for e in effects {
             record(&mut run, e);
         }
     }
     Ok(run)
+}
+
+/// True when every field of `want` is present in `got` with a matching value.
+/// Objects match recursively; any other value must be equal.
+pub fn contains(got: &serde_json::Value, want: &serde_json::Value) -> bool {
+    match (got, want) {
+        (serde_json::Value::Object(g), serde_json::Value::Object(w)) => w
+            .iter()
+            .all(|(k, v)| g.get(k).is_some_and(|gv| contains(gv, v))),
+        _ => got == want,
+    }
 }
 
 fn record(run: &mut Run, e: Effect) {
@@ -135,10 +181,16 @@ fn record(run: &mut Run, e: Effect) {
 pub struct InvariantChecker {
     last_seq: u64,
     closed: BTreeSet<u64>,
+    last_media_seq: u32,
+    /// Last `output.delta` chunk sent per generation.
+    sent_chunks: std::collections::BTreeMap<u64, u64>,
 }
 
 impl InvariantChecker {
     pub fn observe(&mut self, e: &Effect, current_generation: u64) -> Result<(), String> {
+        if let Effect::SendMedia(bytes) = e {
+            return self.observe_media(bytes, current_generation);
+        }
         let Effect::Send(f) = e else { return Ok(()) };
         if f.server_seq != self.last_seq + 1 {
             return Err(format!(
@@ -166,6 +218,41 @@ impl InvariantChecker {
                 self.closed.extend(0..=inv.generation);
             }
             _ => {}
+        }
+        if let ServerMessage::OutputDelta(d) = &f.body {
+            self.sent_chunks.insert(d.generation, d.chunk_seq);
+        }
+        Ok(())
+    }
+
+    /// Output audio: never for a closed or non-current generation, a frame sequence that
+    /// increases by one, and only for chunks whose text was already sent.
+    fn observe_media(&mut self, bytes: &[u8], current_generation: u64) -> Result<(), String> {
+        let frame = semafore_protocol::binary::decode_output(bytes)
+            .map_err(|e| format!("send_media is not an output audio frame: {e}"))?;
+        if frame.seq != self.last_media_seq + 1 {
+            return Err(format!(
+                "output audio seq jumped from {} to {}",
+                self.last_media_seq, frame.seq
+            ));
+        }
+        self.last_media_seq = frame.seq;
+        if self.closed.contains(&frame.generation) || frame.generation != current_generation {
+            return Err(format!(
+                "output audio for generation {} (current {current_generation})",
+                frame.generation
+            ));
+        }
+        let sent = self
+            .sent_chunks
+            .get(&frame.generation)
+            .copied()
+            .unwrap_or(0);
+        if frame.chunk_seq > sent {
+            return Err(format!(
+                "output audio for chunk {} before its text (sent through {sent})",
+                frame.chunk_seq
+            ));
         }
         Ok(())
     }

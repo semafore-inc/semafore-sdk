@@ -6,7 +6,8 @@
 //! attachment epoch come from them. Without them (local `semafore dev`), the runtime makes its
 //! own session ID and uses epoch 1.
 
-use crate::driver::{SessionExit, SessionOptions, start_session};
+use crate::audio::MediaPacket;
+use crate::driver::{SessionExit, SessionOptions, start_session_with_speech};
 use crate::hooks::AgentHooks;
 use axum::Router;
 use axum::extract::State;
@@ -15,12 +16,14 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
+use semafore_core::protocol::binary;
 use semafore_core::protocol::{
-    ClientFrame, ErrorCode, HelloFrame, HelloMessage, PROTOCOL_VERSION, RetryScope, RuntimeError,
-    ServerFrame, ServerMessage, Supported, negotiate,
+    AudioCodec, AudioOutputFormat, ClientFrame, ErrorCode, FEATURE_AUDIO_INPUT, FEATURE_AUDIO_OPUS,
+    FEATURE_AUDIO_OUTPUT, FEATURE_PLAYBACK_ACK, HelloFrame, HelloMessage, OPUS_SAMPLE_RATES,
+    PROTOCOL_VERSION, RetryScope, RuntimeError, ServerFrame, ServerMessage, Supported, negotiate,
 };
 use semafore_core::reducer::{Event, SessionConfig};
-use semafore_models::ChatModel;
+use semafore_models::{ChatModel, SpeechModel};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,10 +36,15 @@ pub const RESIDENT_EPOCH_HEADER: &str = "x-semaphore-resident-attachment";
 /// WebSocket close code for policy violations (RFC 6455).
 const CLOSE_POLICY: u16 = 1008;
 
+/// `binary_id` of the runtime's output audio frames.
+pub const OUTPUT_AUDIO_BINARY_ID: u16 = 1;
+
 /// Everything needed to run sessions for one agent.
 pub struct Runtime {
     pub model: Arc<dyn ChatModel>,
     pub hooks: Arc<dyn AgentHooks>,
+    /// Speaks replies when a client negotiates `audio.output`. Set with [`Runtime::with_speech`].
+    pub speech: Option<Arc<dyn SpeechModel>>,
     pub supported: Supported,
     /// Deployed revision, reported in `runtime.welcome`.
     pub revision: Option<String>,
@@ -51,14 +59,69 @@ impl Runtime {
         Self {
             model,
             hooks,
+            speech: None,
             supported: Supported {
                 versions: vec![PROTOCOL_VERSION.to_owned()],
-                features: options.config.features.clone(),
+                features: options
+                    .config
+                    .features
+                    .iter()
+                    .cloned()
+                    .chain([
+                        FEATURE_PLAYBACK_ACK.to_owned(),
+                        FEATURE_AUDIO_INPUT.to_owned(),
+                        FEATURE_AUDIO_OPUS.to_owned(),
+                    ])
+                    .collect(),
             },
             revision: None,
             hello_timeout: Duration::from_secs(5),
             options,
         }
+    }
+
+    /// Speaks replies with `speech` and offers `audio.output`.
+    pub fn with_speech(mut self, speech: Arc<dyn SpeechModel>) -> Self {
+        self.speech = Some(speech);
+        if !self
+            .supported
+            .features
+            .iter()
+            .any(|f| f == FEATURE_AUDIO_OUTPUT)
+        {
+            self.supported
+                .features
+                .push(FEATURE_AUDIO_OUTPUT.to_owned());
+        }
+        self
+    }
+
+    /// The output format a session announces when it negotiated `audio.output`: Opus when the
+    /// client also negotiated `audio.opus` (at the model's rate, or 48 kHz when Opus cannot run
+    /// at it), PCM at the model's rate otherwise.
+    fn audio_output(&self, features: &[String]) -> Option<AudioOutputFormat> {
+        let speech = self.speech.as_ref()?;
+        let has = |name: &str| features.iter().any(|f| f == name);
+        if !has(FEATURE_AUDIO_OUTPUT) {
+            return None;
+        }
+        let rate = speech.format().sample_rate;
+        let (codec, sample_rate) = if has(FEATURE_AUDIO_OPUS) {
+            let rate = if OPUS_SAMPLE_RATES.contains(&rate) {
+                rate
+            } else {
+                48_000
+            };
+            (AudioCodec::Opus, rate)
+        } else {
+            (AudioCodec::PcmS16le, rate)
+        };
+        Some(AudioOutputFormat {
+            binary_id: OUTPUT_AUDIO_BINARY_ID,
+            codec,
+            sample_rate,
+            channels: 1,
+        })
     }
 }
 
@@ -167,10 +230,17 @@ async fn run_socket(rt: Arc<Runtime>, socket: WebSocket, session_id: String, epo
     opts.config.session_id = session_id.clone();
     opts.config.attachment_epoch = epoch;
     opts.config.version = negotiated.version;
+    opts.config.audio_output = rt.audio_output(&negotiated.features);
     opts.config.features = negotiated.features;
     opts.config.revision = rt.revision.clone();
     let limit = opts.config.limits.max_control_frame_bytes as usize;
-    let mut session = start_session(opts, rt.model.clone(), rt.hooks.clone());
+    let audio = opts
+        .config
+        .features
+        .iter()
+        .any(|f| f == FEATURE_AUDIO_INPUT);
+    let mut session =
+        start_session_with_speech(opts, rt.model.clone(), rt.speech.clone(), rt.hooks.clone());
     tracing::info!(session_id, epoch, "session attached");
 
     loop {
@@ -188,9 +258,19 @@ async fn run_socket(rt: Arc<Runtime>, socket: WebSocket, session_id: String, epo
                             message: format!("invalid frame: {e}"),
                         },
                     },
+                    Some(Ok(Message::Binary(bytes))) if audio => {
+                        match media_frame(&bytes, limit) {
+                            Ok(packet) => {
+                                // A full queue drops the frame; the track reports the gap.
+                                let _ = session.media.try_send(packet);
+                                continue;
+                            }
+                            Err((code, message)) => Event::Reject { code, message },
+                        }
+                    }
                     Some(Ok(Message::Binary(_))) => Event::Reject {
                         code: ErrorCode::InvalidFrame,
-                        message: "binary frames are not part of the text.control profile".into(),
+                        message: "binary frames need the audio.input feature".into(),
                     },
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
@@ -206,6 +286,11 @@ async fn run_socket(rt: Arc<Runtime>, socket: WebSocket, session_id: String, epo
                     break;
                 }
             }
+            Some(audio) = session.media_out.recv() => {
+                if sink.send(Message::Binary(audio.into())).await.is_err() {
+                    break;
+                }
+            }
         }
     }
     session.close();
@@ -214,6 +299,23 @@ async fn run_socket(rt: Arc<Runtime>, socket: WebSocket, session_id: String, epo
         let _ = sink.send(close(CLOSE_POLICY, "control_overflow")).await;
     }
     tracing::info!(session_id, ?exit, "session ended");
+}
+
+/// Parses a binary media frame within the frame size limit.
+fn media_frame(bytes: &[u8], limit: usize) -> Result<MediaPacket, (ErrorCode, String)> {
+    if bytes.len() > limit {
+        return Err((
+            ErrorCode::FrameTooLarge,
+            format!("binary frames are limited to {limit} bytes"),
+        ));
+    }
+    let frame = binary::decode(bytes)
+        .map_err(|e| (ErrorCode::InvalidTrack, format!("binary frame: {e}")))?;
+    Ok(MediaPacket {
+        binary_id: frame.binary_id,
+        seq: frame.seq,
+        payload: frame.payload.to_vec(),
+    })
 }
 
 fn close(code: u16, reason: &'static str) -> Message {

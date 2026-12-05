@@ -434,3 +434,203 @@ async fn health_endpoint_answers() {
     assert!(buf.starts_with("HTTP/1.1 200"));
     assert!(buf.ends_with("ok"));
 }
+
+/// Streams three fixed chunks and records every prompt it is given.
+struct Recorder {
+    prompts: std::sync::Mutex<Vec<Vec<semafore_models::ChatMessage>>>,
+    /// Pause between chunks.
+    gap: Duration,
+}
+
+impl Recorder {
+    fn new(gap_ms: u64) -> Arc<Self> {
+        Arc::new(Self {
+            prompts: Default::default(),
+            gap: Duration::from_millis(gap_ms),
+        })
+    }
+}
+
+impl ChatModel for Recorder {
+    fn name(&self) -> &str {
+        "recorder"
+    }
+    fn capabilities(&self) -> semafore_models::Capabilities {
+        semafore_models::Capabilities {
+            streaming: true,
+            tool_calls: false,
+            cancel: true,
+        }
+    }
+    fn stream(
+        &self,
+        request: semafore_models::ChatRequest,
+        events: mpsc::Sender<semafore_models::ModelEvent>,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<Result<(), semafore_models::ModelError>> {
+        self.prompts.lock().unwrap().push(request.messages);
+        let gap = self.gap;
+        Box::pin(async move {
+            for t in ["Once", " upon", " a time"] {
+                tokio::time::sleep(gap).await;
+                let _ = events
+                    .send(semafore_models::ModelEvent::Text(t.into()))
+                    .await;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn playback_opts() -> SessionOptions {
+    let mut o = opts();
+    o.config.features.push(FEATURE_PLAYBACK_ACK.into());
+    o
+}
+
+fn played(generation: u64, start: u64, end: u64) -> Event {
+    client(
+        None,
+        ClientMessage::PlaybackAck(PlaybackAck {
+            output_id: "out_1".into(),
+            generation,
+            chunk_start_seq: start,
+            chunk_end_seq: end,
+        }),
+    )
+}
+
+/// Conversation turns (role, text) of the last prompt, without the system message.
+fn last_turns(model: &Recorder) -> Vec<(semafore_models::Role, String)> {
+    let prompts = model.prompts.lock().unwrap();
+    prompts
+        .last()
+        .unwrap()
+        .iter()
+        .filter(|m| m.role != semafore_models::Role::System)
+        .map(|m| (m.role, m.content.clone()))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupt_while_playing_keeps_only_the_heard_prefix() {
+    use semafore_models::Role::{Assistant, User};
+    let model = Recorder::new(0);
+    let mut s = start_session(playback_opts(), model.clone(), Arc::new(NoHooks));
+    s.frames.recv().await.unwrap();
+    s.events.send(say(1, "tell me a story")).await.unwrap();
+    let frames = until(&mut s.frames, is("output.completed")).await;
+    assert_eq!(text_of(&frames), "Once upon a time");
+
+    // The client played two of three chunks, then the user interrupted.
+    s.events.send(played(1, 1, 2)).await.unwrap();
+    s.events
+        .send(client(
+            Some("cmd_1"),
+            ClientMessage::InteractionInterrupt(InteractionInterrupt { generation: 1 }),
+        ))
+        .await
+        .unwrap();
+    let frames = until(&mut s.frames, is("command.ack")).await;
+    let inv = frames
+        .iter()
+        .find_map(|f| match &f.body {
+            ServerMessage::OutputInvalidated(i) => Some(i.clone()),
+            _ => None,
+        })
+        .expect("output.invalidated");
+    assert_eq!(inv.last_sent_chunk_seq, Some(3));
+    assert_eq!(inv.last_played_chunk_seq, Some(2));
+
+    s.events.send(say(2, "go on")).await.unwrap();
+    until(&mut s.frames, is("output.completed")).await;
+    assert_eq!(
+        last_turns(&model),
+        vec![
+            (User, "tell me a story".into()),
+            (Assistant, "Once upon…".into()),
+            (User, "go on".into()),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn superseded_reply_lands_before_the_new_turn_and_drops_when_unheard() {
+    use semafore_models::Role::User;
+    let model = Recorder::new(0);
+    let mut s = start_session(playback_opts(), model.clone(), Arc::new(NoHooks));
+    s.frames.recv().await.unwrap();
+    s.events.send(say(1, "tell me a story")).await.unwrap();
+    until(&mut s.frames, is("output.completed")).await;
+
+    // Nothing was played when the next turn arrived: the reply never reached the user.
+    s.events.send(say(2, "actually, never mind")).await.unwrap();
+    let frames = until(&mut s.frames, is("output.completed")).await;
+    assert!(frames.iter().any(|f| matches!(&f.body,
+        ServerMessage::OutputInvalidated(i)
+            if i.reason == InvalidationReason::Superseded && i.last_played_chunk_seq == Some(0))));
+    assert_eq!(
+        last_turns(&model),
+        vec![
+            (User, "tell me a story".into()),
+            (User, "actually, never mind".into()),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_playback_ack_history_keeps_what_was_sent() {
+    use semafore_models::Role::{Assistant, User};
+    let model = Recorder::new(0);
+    let mut s = start_session(opts(), model.clone(), Arc::new(NoHooks));
+    s.frames.recv().await.unwrap();
+    s.events.send(say(1, "tell me a story")).await.unwrap();
+    until(&mut s.frames, is("output.completed")).await;
+    s.events.send(played(1, 1, 1)).await.unwrap();
+    let frames = until(&mut s.frames, is("runtime.error")).await;
+    let ServerMessage::RuntimeError(e) = &frames.last().unwrap().body else {
+        unreachable!()
+    };
+    assert_eq!(e.code, ErrorCode::InvalidPlaybackAck);
+
+    s.events.send(say(2, "go on")).await.unwrap();
+    until(&mut s.frames, is("output.completed")).await;
+    assert_eq!(
+        last_turns(&model),
+        vec![
+            (User, "tell me a story".into()),
+            (Assistant, "Once upon a time".into()),
+            (User, "go on".into()),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reply_superseded_mid_stream_precedes_the_new_turn_trimmed_to_played() {
+    use semafore_models::Role::{Assistant, User};
+    let model = Recorder::new(100);
+    let mut s = start_session(playback_opts(), model.clone(), Arc::new(NoHooks));
+    s.frames.recv().await.unwrap();
+    s.events.send(say(1, "tell me a story")).await.unwrap();
+    until(
+        &mut s.frames,
+        |f| matches!(&f.body, ServerMessage::OutputDelta(d) if d.chunk_seq == 2),
+    )
+    .await;
+    s.events.send(played(1, 1, 1)).await.unwrap();
+    s.events.send(say(2, "go on")).await.unwrap();
+    let frames = until(&mut s.frames, is("output.completed")).await;
+    assert!(frames.iter().any(|f| matches!(&f.body,
+        ServerMessage::OutputInvalidated(i)
+            if i.reason == InvalidationReason::Superseded
+                && i.last_sent_chunk_seq == Some(2)
+                && i.last_played_chunk_seq == Some(1))));
+    assert_eq!(
+        last_turns(&model),
+        vec![
+            (User, "tell me a story".into()),
+            (Assistant, "Once…".into()),
+            (User, "go on".into()),
+        ]
+    );
+}

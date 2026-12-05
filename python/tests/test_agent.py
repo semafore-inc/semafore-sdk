@@ -197,3 +197,218 @@ def test_interrupt_stays_fast_while_a_handler_holds_the_gil():
 
         latency = run(main())
         print(f"interrupt latency with a GIL-holding handler: {latency * 1000:.1f} ms")
+
+
+def test_playback_ack_reports_the_heard_prefix_on_interrupt():
+    agent = sf.Agent("echo", sf.models.echo(delay_ms=200))
+    with serve_in_thread(agent) as url:
+
+        async def main():
+            async with await connect_agent(url, optional=("task.status", "playback.ack")) as conn:
+                assert "playback.ack" in conn.features
+                conn.send_text("one two three four five six")
+                frames = await frames_until(
+                    conn, "output.delta", match=lambda f: f["payload"]["chunk_seq"] == 2
+                )
+                delta = frames[-1]["payload"]
+                cmd = conn.ack_played(delta["output_id"], delta["generation"], 1, 2, confirm=True)
+                acked = await frames_until(
+                    conn, "command.ack", match=lambda f: f["payload"]["command_id"] == cmd
+                )
+                assert acked[-1]["payload"]["result"] == {"status": "applied", "played_through": 2}
+                conn.interrupt(delta["generation"])
+                frames = await frames_until(conn, "output.invalidated")
+                inv = frames[-1]["payload"]
+                assert inv["last_played_chunk_seq"] == 2
+                assert inv["last_sent_chunk_seq"] >= 2
+
+        run(main())
+
+
+def _pcm(seconds: float, tone: bool, rate: int = 16_000) -> bytes:
+    import array
+    import math
+
+    n = int(seconds * rate)
+    amp = 0.4 * 32767 if tone else 0.0
+    return array.array(
+        "h", (int(amp * math.sin(2 * math.pi * 220 * i / rate)) for i in range(n))
+    ).tobytes()
+
+
+def test_spoken_turn_goes_through_the_transcriber():
+    agent = sf.Agent("voice", sf.models.echo(delay_ms=1))
+    heard: list[sf.Utterance] = []
+
+    @agent.transcriber
+    async def transcribe(ctx, utterance: sf.Utterance) -> str | None:
+        heard.append(utterance)
+        return f"heard {utterance.duration:.1f} seconds"
+
+    with serve_in_thread(agent) as url:
+
+        async def main():
+            async with await connect_agent(url, required=("text.control", "audio.input")) as conn:
+                mic = conn.open_audio("mic", sample_rate=16_000)
+                acked = await frames_until(conn, "command.ack")
+                assert acked[-1]["payload"]["result"]["status"] == "opened"
+                audio = _pcm(0.4, False) + _pcm(0.8, True) + _pcm(1.0, False)
+                chunk = 640  # 20 ms
+                for i in range(0, len(audio), chunk):
+                    mic.send_pcm(audio[i : i + chunk])
+                frames = await frames_until(conn, "output.completed")
+                speech = [f["payload"]["state"] for f in frames if f["type"] == "input.speech"]
+                assert speech == ["started", "ended"]
+                reply = "".join(f["payload"]["text"] for f in frames if f["type"] == "output.delta")
+                assert reply == "heard 0.8 seconds"
+
+        run(main())
+    assert len(heard) == 1
+    u = heard[0]
+    assert u.track_id == "mic" and u.sample_rate == 16_000
+    assert abs(len(u.pcm) / 2 / 16_000 - (u.duration + 0.3)) < 0.05
+
+
+MODELS = Path(__file__).resolve().parents[2] / "target" / "models"
+SILERO_MODEL = MODELS / "silero_vad_16k_op15.onnx"
+
+
+def test_silero_needs_a_model_path(monkeypatch):
+    monkeypatch.delenv("SEMAFORE_SILERO_MODEL", raising=False)
+    with pytest.raises(ValueError, match="SEMAFORE_SILERO_MODEL"):
+        sf.vad.silero()
+    with pytest.raises(ValueError, match="cannot load"):
+        sf.vad.silero("/nonexistent/silero.onnx")
+
+
+@pytest.mark.skipif(not SILERO_MODEL.exists(), reason="no Silero model (make sdk-models)")
+def test_silero_does_not_take_a_steady_tone_for_speech():
+    vad = sf.vad.silero(SILERO_MODEL)
+    assert repr(vad) == "Vad('silero')"
+    agent = sf.Agent("voice", sf.models.echo(delay_ms=1), vad=vad)
+    heard: list[sf.Utterance] = []
+
+    @agent.transcriber
+    async def transcribe(ctx, utterance: sf.Utterance) -> str | None:
+        heard.append(utterance)
+        return "heard"
+
+    with serve_in_thread(agent) as url:
+
+        async def main():
+            async with await connect_agent(url, required=("text.control", "audio.input")) as conn:
+                mic = conn.open_audio("mic", sample_rate=16_000)
+                await frames_until(conn, "command.ack")
+                # The tone the energy detector hears as 0.8 s of speech (see above).
+                audio = _pcm(0.4, False) + _pcm(0.8, True) + _pcm(1.0, False)
+                for i in range(0, len(audio), 640):
+                    mic.send_pcm(audio[i : i + 640])
+                conn.send_text("done")
+                frames = await frames_until(conn, "output.completed")
+                assert not [f for f in frames if f["type"] == "input.speech"]
+
+        run(main())
+    assert heard == []
+
+
+def test_transcriber_must_be_async_and_unique():
+    agent = sf.Agent("voice", sf.models.echo())
+    with pytest.raises(TypeError):
+        agent.transcriber(lambda ctx, u: None)
+
+    @agent.transcriber
+    async def first(ctx, u):
+        return None
+
+    with pytest.raises(ValueError):
+
+        @agent.transcriber
+        async def second(ctx, u):
+            return None
+
+
+def test_replies_are_spoken_to_clients_that_ask():
+    script = [
+        {"kind": "text", "text": "Hello there.", "delay_ms": 2},
+        {"kind": "text", "text": " Bye", "delay_ms": 2},
+    ]
+    agent = sf.Agent(
+        "speaker",
+        sf.models.fake([script]),
+        speech=sf.models.fake_speech(sample_rate=16_000, ms_per_char=10),
+    )
+    assert agent.speech is not None and agent.speech.sample_rate == 16_000
+
+    with serve_in_thread(agent) as url:
+
+        async def main():
+            optional = ("task.status", "audio.output", "playback.ack")
+            async with await connect_agent(url, optional=optional) as conn:
+                assert conn.audio_output == {
+                    "binary_id": 1,
+                    "codec": "pcm_s16le",
+                    "sample_rate": 16_000,
+                    "channels": 1,
+                }
+                conn.send_text("hi")
+                deltas: dict[int, str] = {}
+                pcm: dict[int, bytearray] = {}
+                ended: set[int] = set()
+                completed = False
+                while not completed or set(deltas) - ended:
+                    frame = await asyncio.wait_for(conn.recv(), 5)
+                    assert frame is not None
+                    p = frame["payload"]
+                    if frame["type"] == "output.delta":
+                        deltas[p["chunk_seq"]] = p["text"]
+                    elif frame["type"] == "output.completed":
+                        completed = True
+                    elif frame["type"] == "output.audio":
+                        assert p["generation"] == 1 and p["chunk_seq"] not in ended
+                        pcm.setdefault(p["chunk_seq"], bytearray()).extend(p["pcm"])
+                        if p["last"]:
+                            ended.add(p["chunk_seq"])
+                assert deltas == {1: "Hello there. ", 2: "Bye"}
+                # 10 ms of 16 kHz mono s16 per character.
+                assert {c: len(b) for c, b in pcm.items()} == {1: 13 * 320, 2: 3 * 320}
+                conn.ack_played("out_1", 1, 1, 2, confirm=True)
+                acked = await frames_until(conn, "command.ack")
+                assert acked[-1]["payload"]["result"]["status"] == "applied"
+
+            # A text-only client gets no audio from the same agent.
+            async with await connect_agent(url) as conn:
+                assert conn.audio_output is None
+                conn.send_text("hi")
+                frames = await frames_until(conn, "output.completed")
+                assert all(f["type"] != "output.audio" for f in frames)
+
+            # A client that negotiates Opus gets one Opus packet per frame.
+            optional = ("audio.output", "audio.opus")
+            async with await connect_agent(url, optional=optional) as conn:
+                assert conn.audio_output is not None
+                assert conn.audio_output["codec"] == "opus"
+                conn.send_text("hi")
+                packets: dict[int, list[bytes]] = {}
+                done: set[int] = set()
+                while done != {1, 2}:
+                    frame = await asyncio.wait_for(conn.recv(), 5)
+                    assert frame is not None
+                    if frame["type"] == "output.audio":
+                        p = frame["payload"]
+                        assert "pcm" not in p and p["opus"]
+                        packets.setdefault(p["chunk_seq"], []).append(p["opus"])
+                        if p["last"]:
+                            done.add(p["chunk_seq"])
+                # 40 ms packets, the tail padded: 130 ms and 30 ms of speech.
+                assert {c: len(v) for c, v in packets.items()} == {1: 4, 2: 1}
+
+        run(main())
+
+
+def test_speech_models_validate_their_format():
+    with pytest.raises(ValueError):
+        sf.models.fake_speech(sample_rate=1_000)
+    s = sf.models.openai_speech(api_key_env=None, sample_rate=22_050)
+    assert s.sample_rate == 22_050 and s.name == "gpt-4o-mini-tts"
+    with pytest.raises(ValueError):
+        sf.models.openai_speech(api_key_env=None, sample_rate=0)

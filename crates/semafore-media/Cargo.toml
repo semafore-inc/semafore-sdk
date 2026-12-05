@@ -1,0 +1,26 @@
+[package]
+name = "semafore-media"
+description = "Semafore Runtime media: PCM frames, resampling, voice activity, turn detection and jitter buffering."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["opus"]
+# Opus through the reference libopus, built from vendored source (needs cmake and a C compiler).
+opus = ["dep:opus"]
+# Silero VAD on tract, a pure-Rust ONNX runtime. The model file is supplied at run time.
+silero = ["dep:tract-onnx"]
+
+[dependencies]
+thiserror.workspace = true
+opus = { workspace = true, optional = true }
+tract-onnx = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

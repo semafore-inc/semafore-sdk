@@ -10,7 +10,7 @@ from typing import Any
 
 from . import _native
 
-__all__ = ["AgentConnection", "RuntimeRefused", "connect_agent"]
+__all__ = ["AgentConnection", "AudioTrack", "RuntimeRefused", "connect_agent"]
 
 
 class RuntimeRefused(RuntimeError):
@@ -21,6 +21,32 @@ class RuntimeRefused(RuntimeError):
         super().__init__(f"{error.get('code')}: {error.get('message')}")
         self.code = error.get("code")
         self.error = dict(error)
+
+
+class AudioTrack:
+    """An open input audio track. Send ``s16le`` PCM in the format it was opened with."""
+
+    def __init__(
+        self, conn: AgentConnection, track_id: str, binary_id: int, sample_rate: int, channels: int
+    ) -> None:
+        """Use :meth:`AgentConnection.open_audio`."""
+        self._conn = conn
+        self.track_id = track_id
+        self.binary_id = binary_id
+        self.sample_rate = sample_rate
+        self.channels = channels
+        self._seq = 0
+
+    def send_pcm(self, pcm: bytes) -> None:
+        """Sends one chunk of interleaved signed 16-bit little-endian PCM (20 ms is typical)."""
+        if len(pcm) % (2 * self.channels):
+            raise ValueError("pcm must hold whole 16-bit sample frames")
+        self._seq += 1
+        self._conn._client.send_bytes(_native.encode_audio_frame(self.binary_id, self._seq, pcm))
+
+    def close(self) -> str:
+        """Closes the track. An utterance in progress is discarded. Returns the command ID."""
+        return self._conn._command("track.close", {"track_id": self.track_id})
 
 
 class AgentConnection:
@@ -36,9 +62,13 @@ class AgentConnection:
         self.features: list[str] = payload.get("features", [])
         self.limits: dict[str, Any] = payload.get("limits", {})
         self.command_window: str = payload["command_window"]["id"]
+        #: Format of spoken replies (``binary_id``, ``codec``, ``sample_rate``, ``channels``)
+        #: when ``audio.output`` was negotiated, else ``None``.
+        self.audio_output: dict[str, Any] | None = payload.get("audio_output")
         self.generation = 0
         self._track_seq: dict[str, int] = {}
         self._commands = itertools.count(1)
+        self._audio: list[AudioTrack] = []
         self._started = time.monotonic()
 
     # ---- sending -------------------------------------------------------------------------
@@ -80,19 +110,78 @@ class AgentConnection:
         self._frame("interaction.interrupt", {"generation": gen}, command_id)
         return command_id
 
+    def _command(self, kind: str, payload: dict[str, Any]) -> str:
+        command_id = f"cmd_{next(self._commands)}"
+        self._frame(kind, payload, command_id)
+        return command_id
+
+    def open_audio(
+        self, track_id: str = "mic", *, sample_rate: int = 16_000, channels: int = 1
+    ) -> AudioTrack:
+        """Opens an input audio track (needs ``audio.input``). Then stream with ``send_pcm``.
+
+        The runtime acknowledges with ``command.ack``; a refusal arrives as
+        ``runtime.error invalid_track``.
+        """
+        binary_id = len(self._audio) + 1
+        self._command(
+            "track.open",
+            {
+                "track_id": track_id,
+                "binary_id": binary_id,
+                "codec": "pcm_s16le",
+                "sample_rate": sample_rate,
+                "channels": channels,
+            },
+        )
+        track = AudioTrack(self, track_id, binary_id, sample_rate, channels)
+        self._audio.append(track)
+        return track
+
     def cancel_task(self, task_id: str) -> str:
         """Asks the runtime to cancel a task. Returns the command ID."""
         command_id = f"cmd_{next(self._commands)}"
         self._frame("task.cancel", {"task_id": task_id}, command_id)
         return command_id
 
+    def ack_played(
+        self, output_id: str, generation: int, start: int, end: int, *, confirm: bool = False
+    ) -> str | None:
+        """Reports chunks ``start..=end`` of an output as played (needs ``playback.ack``).
+
+        Ranges must continue the played prefix. An interrupted reply is kept in the
+        agent's history only up to the last acknowledged chunk. With ``confirm=True``
+        the ack is a command and the returned ID is echoed in ``command.ack``.
+        """
+        command_id = f"cmd_{next(self._commands)}" if confirm else None
+        payload = {
+            "output_id": output_id,
+            "generation": generation,
+            "chunk_start_seq": start,
+            "chunk_end_seq": end,
+        }
+        self._frame("playback.ack", payload, command_id)
+        return command_id
+
     # ---- receiving -----------------------------------------------------------------------
 
     async def recv(self) -> dict[str, Any] | None:
-        """The next frame, or ``None`` when the connection has closed."""
+        """The next frame, or ``None`` when the connection has closed.
+
+        Spoken output arrives as ``{"type": "output.audio", "payload": {...}}`` with
+        ``generation``, ``chunk_seq`` (the ``output.delta`` it speaks), ``last`` (the chunk's
+        final frame: acknowledge the chunk with :meth:`ack_played` once it has played),
+        ``seq`` and the audio: ``pcm`` (mono ``s16le`` bytes at ``audio_output["sample_rate"]``),
+        or ``opus`` (one Opus packet; empty on a final frame without audio) when the session
+        negotiated ``audio.opus``. Audio frames are not ordered relative to JSON frames; match
+        them by generation and chunk.
+        """
         raw = await self._client.recv()
         if raw is None:
             return None
+        if isinstance(raw, bytes):
+            codec = (self.audio_output or {}).get("codec", "pcm_s16le")
+            return _output_audio(raw, "opus" if codec == "opus" else "pcm")
         frame = json.loads(raw)
         payload = frame.get("payload", {})
         if frame.get("type") == "output.delta":
@@ -130,6 +219,21 @@ class AgentConnection:
     async def __aexit__(self, *_: object) -> None:
         """Closes the connection."""
         self.close()
+
+
+def _output_audio(raw: bytes, key: str) -> dict[str, Any]:
+    binary_id, seq, generation, chunk_seq, last, audio = _native.decode_output_audio(raw)
+    return {
+        "type": "output.audio",
+        "payload": {
+            "binary_id": binary_id,
+            "seq": seq,
+            "generation": generation,
+            "chunk_seq": chunk_seq,
+            "last": last,
+            key: audio,
+        },
+    }
 
 
 async def connect_agent(

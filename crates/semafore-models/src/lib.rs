@@ -6,7 +6,8 @@
 //! (`adapters/src/semaphore_adapters/model_profile.py`): the runtime never branches on model names.
 //!
 //! S1 ships an OpenAI-compatible streaming chat provider (it also serves vLLM on Semafore) and a
-//! scripted [`FakeModel`] for deterministic tests.
+//! scripted [`FakeModel`] for deterministic tests. S2 adds speech synthesis: the [`SpeechModel`]
+//! trait, an OpenAI-compatible provider ([`OpenAiSpeech`]) and [`FakeSpeech`].
 
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -16,9 +17,11 @@ use tokio_util::sync::CancellationToken;
 
 mod fake;
 mod openai;
+mod speech;
 
 pub use fake::{FakeModel, FakeStep};
 pub use openai::{OpenAiCompatible, SseParser};
+pub use speech::{FakeSpeech, OpenAiSpeech, PcmDecoder, SpeechFormat, SpeechModel, SpeechRequest};
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 

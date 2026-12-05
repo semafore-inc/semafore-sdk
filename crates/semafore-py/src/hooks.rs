@@ -3,10 +3,10 @@
 use crate::PySession;
 use crate::sim::ClockShared;
 use pyo3::prelude::*;
-use pyo3::types::{PyCFunction, PyTuple};
+use pyo3::types::{PyBytes, PyCFunction, PyTuple};
 use semafore_core::reducer::TaskOutcome;
 use semafore_models::{BoxFuture, ToolCall, ToolSpec};
-use semafore_server::{AgentHooks, Change, SessionHandle, TaskRun};
+use semafore_server::{AgentHooks, Change, SessionHandle, TaskRun, Utterance};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
@@ -18,6 +18,8 @@ pub struct PyHooks {
     system_prompt: String,
     tools: Vec<ToolSpec>,
     watched: Vec<String>,
+    /// The agent registered `@agent.transcriber`.
+    transcriber: bool,
     /// Set only in `simulate`: Python is marked busy whenever work is posted to its loop.
     clock: Option<Arc<ClockShared>>,
 }
@@ -29,6 +31,7 @@ impl PyHooks {
         system_prompt: String,
         tools: Vec<ToolSpec>,
         watched: Vec<String>,
+        transcriber: bool,
     ) -> Self {
         Self {
             agent: Arc::new(agent),
@@ -36,6 +39,7 @@ impl PyHooks {
             system_prompt,
             tools,
             watched,
+            transcriber,
             clock: None,
         }
     }
@@ -204,6 +208,39 @@ impl AgentHooks for PyHooks {
             if let Err(e) = fut.await {
                 eprintln!("semafore: change handler failed: {e}");
             }
+        })
+    }
+
+    fn transcribe(
+        &self,
+        utterance: Utterance,
+        handle: SessionHandle,
+    ) -> BoxFuture<Result<Option<String>, String>> {
+        if !self.transcriber {
+            return Box::pin(async { Ok(None) });
+        }
+        let pcm: Vec<u8> = utterance
+            .samples
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let fut = self.call("_transcribe", move |py| {
+            PyTuple::new(
+                py,
+                [
+                    utterance.track_id.into_pyobject(py)?.into_any(),
+                    PyBytes::new(py, &pcm).into_any(),
+                    utterance.sample_rate.into_pyobject(py)?.into_any(),
+                    utterance.start_us.into_pyobject(py)?.into_any(),
+                    utterance.end_us.into_pyobject(py)?.into_any(),
+                    session(py, handle)?.into_any(),
+                ],
+            )
+        });
+        Box::pin(async move {
+            let s = fut.await?;
+            serde_json::from_str::<Option<String>>(&s)
+                .map_err(|e| format!("transcriber must return text or None: {e}"))
         })
     }
 

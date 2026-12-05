@@ -15,7 +15,8 @@ use pyo3::prelude::*;
 use semafore_core::reducer::TaskSpec;
 use semafore_core::testing::{Transcript, run_transcript as run_core_transcript};
 use semafore_models::{
-    ChatMessage, ChatModel, ChatRequest, FakeModel, FakeStep, ModelEvent, OpenAiCompatible,
+    ChatMessage, ChatModel, ChatRequest, FakeModel, FakeSpeech, FakeStep, ModelEvent,
+    OpenAiCompatible, OpenAiSpeech, SpeechModel,
 };
 use semafore_server::{Runtime, SessionHandle};
 use serde_json::Value;
@@ -168,10 +169,92 @@ impl PySession {
     }
 }
 
+/// A speech (text-to-speech) model implemented in Rust.
+#[pyclass(name = "Speech", module = "semafore._native", frozen)]
+pub struct PySpeech {
+    inner: Arc<dyn SpeechModel>,
+}
+
+#[pymethods]
+impl PySpeech {
+    /// OpenAI-compatible `/audio/speech` returning raw PCM at `sample_rate` (OpenAI: 24 kHz).
+    /// The key is read from the named environment variable inside Rust.
+    #[staticmethod]
+    #[pyo3(signature = (model, voice, base_url, api_key_env=None, sample_rate=24_000))]
+    fn openai(
+        model: String,
+        voice: String,
+        base_url: String,
+        api_key_env: Option<String>,
+        sample_rate: u32,
+    ) -> PyResult<Self> {
+        let inner = match api_key_env {
+            Some(env) => OpenAiSpeech::from_env(model, voice, base_url, &env),
+            None => OpenAiSpeech::new(model, voice, base_url, None),
+        }
+        .and_then(|m| m.with_sample_rate(sample_rate))
+        .map_err(value_err)?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// A deterministic tone, `ms_per_char` per character, for tests and offline development.
+    #[staticmethod]
+    #[pyo3(signature = (sample_rate=16_000, ms_per_char=10))]
+    fn fake(sample_rate: u32, ms_per_char: u32) -> PyResult<Self> {
+        if !(8_000..=48_000).contains(&sample_rate) {
+            return Err(value_err("sample_rate must be 8000 to 48000 Hz"));
+        }
+        let inner = FakeSpeech {
+            sample_rate,
+            ms_per_char,
+            ..FakeSpeech::default()
+        };
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    #[getter]
+    fn name(&self) -> String {
+        self.inner.name().to_owned()
+    }
+
+    #[getter]
+    fn sample_rate(&self) -> u32 {
+        self.inner.format().sample_rate
+    }
+}
+
+/// A speech detector for input audio tracks.
+#[pyclass(name = "Vad", module = "semafore._native", frozen)]
+pub struct PyVad {
+    silero: semafore_media::silero::SileroModel,
+}
+
+#[pymethods]
+impl PyVad {
+    /// Loads a Silero VAD model (`silero_vad_16k_op15.onnx`, v5 or later) from `path`.
+    #[staticmethod]
+    fn silero(path: std::path::PathBuf) -> PyResult<Self> {
+        semafore_media::silero::SileroModel::load(&path)
+            .map(|silero| Self { silero })
+            .map_err(value_err)
+    }
+
+    #[getter]
+    fn name(&self) -> &'static str {
+        "silero"
+    }
+}
+
 /// Agent behaviour bound to the asyncio loop it runs on.
 #[pyclass(name = "AgentSpec", module = "semafore._native", frozen)]
 pub struct PyAgentSpec {
     model: Arc<dyn ChatModel>,
+    speech: Option<Arc<dyn SpeechModel>>,
+    vad: Option<semafore_media::silero::SileroModel>,
     hooks: Arc<PyHooks>,
     revision: Option<String>,
 }
@@ -181,7 +264,9 @@ impl PyAgentSpec {
     /// `agent` provides the coroutines `_call_tool`, `_on_change` and `_run_task`;
     /// `tools_json` is a list of `{"name", "description", "parameters"}`.
     #[new]
-    #[pyo3(signature = (model, agent, event_loop, system_prompt, tools_json, watched, revision=None))]
+    #[pyo3(signature = (model, agent, event_loop, system_prompt, tools_json, watched, revision=None, transcriber=false, speech=None, vad=None))]
+    // Mirrors the keyword call in `Agent._spec`; a wrapper struct would only move the list.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         model: &PyModel,
         agent: Py<PyAny>,
@@ -190,11 +275,23 @@ impl PyAgentSpec {
         tools_json: String,
         watched: Vec<String>,
         revision: Option<String>,
+        transcriber: bool,
+        speech: Option<&PySpeech>,
+        vad: Option<&PyVad>,
     ) -> PyResult<Self> {
         let tools = serde_json::from_str(&tools_json).map_err(value_err)?;
-        let hooks = PyHooks::new(agent, event_loop, system_prompt, tools, watched);
+        let hooks = PyHooks::new(
+            agent,
+            event_loop,
+            system_prompt,
+            tools,
+            watched,
+            transcriber,
+        );
         Ok(Self {
             model: model.inner.clone(),
+            speech: speech.map(|s| s.inner.clone()),
+            vad: vad.map(|v| v.silero.clone()),
             hooks: Arc::new(hooks),
             revision,
         })
@@ -253,6 +350,12 @@ impl PyServer {
             .ok_or_else(|| PyRuntimeError::new_err("this server is already serving"))?;
         let mut runtime = Runtime::new(spec.model.clone(), spec.hooks.clone());
         runtime.revision = spec.revision.clone();
+        if let Some(speech) = &spec.speech {
+            runtime = runtime.with_speech(speech.clone());
+        }
+        if let Some(silero) = &spec.vad {
+            runtime.options.audio = runtime.options.audio.clone().with_silero(silero.clone());
+        }
         let runtime = Arc::new(runtime);
         let stop = self.stop.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -267,6 +370,41 @@ impl PyServer {
     fn stop(&self) {
         self.stop.cancel();
     }
+}
+
+/// Builds a binary audio frame: the 8-byte header (`semafore_protocol::binary`) + payload.
+#[pyfunction]
+fn encode_audio_frame<'py>(
+    py: Python<'py>,
+    binary_id: u16,
+    seq: u32,
+    payload: &[u8],
+) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+    if seq == 0 {
+        return Err(value_err("sequence numbers start at 1"));
+    }
+    let frame = semafore_core::protocol::binary::encode(binary_id, seq, payload);
+    Ok(pyo3::types::PyBytes::new(py, &frame))
+}
+
+/// Parses an output audio frame (`audio.output`). Returns
+/// `(binary_id, seq, generation, chunk_seq, last_in_chunk, payload)`; the payload is `s16le`
+/// PCM or one Opus packet, as the session negotiated.
+#[pyfunction]
+fn decode_output_audio<'py>(
+    py: Python<'py>,
+    frame: &[u8],
+) -> PyResult<(u16, u32, u64, u64, bool, Bound<'py, pyo3::types::PyBytes>)> {
+    let f = semafore_core::protocol::binary::decode_output(frame).map_err(value_err)?;
+    let payload = pyo3::types::PyBytes::new(py, f.payload);
+    Ok((
+        f.binary_id,
+        f.seq,
+        f.generation,
+        f.chunk_seq,
+        f.last_in_chunk,
+        payload,
+    ))
 }
 
 /// Runs a conformance transcript against the kernel. Returns a JSON report:
@@ -290,11 +428,15 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         semafore_core::protocol::PROTOCOL_VERSION,
     )?;
     m.add_class::<PyModel>()?;
+    m.add_class::<PySpeech>()?;
+    m.add_class::<PyVad>()?;
     m.add_class::<PySession>()?;
     m.add_class::<PyAgentSpec>()?;
     m.add_class::<PyServer>()?;
     m.add_class::<client::PyClient>()?;
     m.add_function(wrap_pyfunction!(run_transcript, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_audio_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_output_audio, m)?)?;
     m.add_class::<sim::PySimClock>()?;
     m.add_function(wrap_pyfunction!(sim::simulate, m)?)?;
     Ok(())

@@ -20,6 +20,8 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "CDLA-Permissive-2.0",
+    # foldhash (through tract's hashbrown, for Silero VAD): permissive, OSI approved.
+    "Zlib",
 ]
 confidence-threshold = 0.9
 

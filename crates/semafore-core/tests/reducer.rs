@@ -578,3 +578,136 @@ fn spawn_args_reach_start_task_and_model_failure_closes_output() {
     );
     assert!(matches!(&fx[..], [Effect::Send(f)] if f.body.type_name() == "runtime.error"));
 }
+
+fn speech_format() -> AudioOutputFormat {
+    AudioOutputFormat {
+        binary_id: 1,
+        codec: AudioCodec::PcmS16le,
+        sample_rate: 24_000,
+        channels: 1,
+    }
+}
+
+fn welcome_audio(
+    features: &[&str],
+    format: Option<AudioOutputFormat>,
+) -> Option<AudioOutputFormat> {
+    let mut cfg = SessionConfig::new("sess_1");
+    cfg.features = features.iter().map(|f| (*f).to_owned()).collect();
+    cfg.audio_output = format;
+    let mut r = SessionReducer::new(cfg, 0);
+    let effects = r.welcome(0);
+    let Some(Effect::Send(f)) = effects.first() else {
+        panic!("no welcome")
+    };
+    let ServerMessage::RuntimeWelcome(w) = &f.body else {
+        panic!("not a welcome")
+    };
+    assert_eq!(w.audio_output.as_ref(), r.audio_output());
+    w.audio_output.clone()
+}
+
+#[test]
+fn welcome_announces_audio_output_only_when_negotiated_with_a_format() {
+    assert_eq!(
+        welcome_audio(
+            &["text.control", FEATURE_AUDIO_OUTPUT],
+            Some(speech_format())
+        ),
+        Some(speech_format())
+    );
+    assert_eq!(
+        welcome_audio(&["text.control"], Some(speech_format())),
+        None
+    );
+    assert_eq!(
+        welcome_audio(&["text.control", FEATURE_AUDIO_OUTPUT], None),
+        None
+    );
+}
+
+#[test]
+fn output_audio_frames_carry_generation_chunk_and_sequence() {
+    let mut cfg = SessionConfig::new("sess_1");
+    cfg.features.push(FEATURE_AUDIO_OUTPUT.into());
+    cfg.audio_output = Some(speech_format());
+    let mut r = SessionReducer::new(cfg, 0);
+    r.welcome(0);
+    r.handle(1, text(1, "hi"));
+    let generation = r.generation();
+    r.handle(
+        2,
+        Event::OutputChunk {
+            output_id: "out_1".into(),
+            generation,
+            text: "Hi. ".into(),
+        },
+    );
+    let mut frames = Vec::new();
+    for (last, payload) in [(false, vec![1u8, 0]), (true, vec![2, 0, 3, 0])] {
+        let effects = r.handle(
+            3,
+            Event::OutputAudio {
+                output_id: "out_1".into(),
+                generation,
+                chunk_seq: 1,
+                last,
+                payload,
+            },
+        );
+        let [Effect::SendMedia(bytes)] = effects.as_slice() else {
+            panic!("expected one media frame, got {effects:?}")
+        };
+        frames.push(bytes.clone());
+    }
+    let a = binary::decode_output(&frames[0]).unwrap();
+    let b = binary::decode_output(&frames[1]).unwrap();
+    assert_eq!(
+        (a.seq, a.generation, a.chunk_seq, a.last_in_chunk),
+        (1, generation, 1, false)
+    );
+    assert_eq!((b.seq, b.chunk_seq, b.last_in_chunk), (2, 1, true));
+    assert_eq!(b.payload, &[2, 0, 3, 0]);
+    assert_eq!(a.binary_id, 1);
+    assert_eq!(r.counters().fenced_audio, 0);
+}
+
+#[test]
+fn output_audio_header_round_trips_and_rejects_bad_input() {
+    let frame = binary::OutputAudioFrame {
+        binary_id: 7,
+        seq: u32::MAX,
+        generation: u64::MAX - 1,
+        chunk_seq: 1 << 40,
+        last_in_chunk: true,
+        payload: &[9, 8, 7],
+    };
+    let bytes = binary::encode_output(&frame);
+    assert_eq!(bytes.len(), binary::OUTPUT_HEADER_LEN + 3);
+    assert_eq!(binary::decode_output(&bytes).unwrap(), frame);
+    assert_eq!(
+        binary::decode_output(&bytes[..10]),
+        Err(binary::BinaryError::Short)
+    );
+    let mut bad = bytes.clone();
+    bad[1] = 0b10;
+    assert_eq!(
+        binary::decode_output(&bad),
+        Err(binary::BinaryError::Reserved)
+    );
+    let mut zero = bytes.clone();
+    zero[4..8].copy_from_slice(&[0; 4]);
+    assert_eq!(
+        binary::decode_output(&zero),
+        Err(binary::BinaryError::ZeroSeq)
+    );
+    // Input frames are not output frames, and the reverse.
+    assert!(matches!(
+        binary::decode_output(&binary::encode(1, 1, &[0; 20])),
+        Err(binary::BinaryError::Kind(1))
+    ));
+    assert!(matches!(
+        binary::decode(&bytes),
+        Err(binary::BinaryError::Kind(2))
+    ));
+}

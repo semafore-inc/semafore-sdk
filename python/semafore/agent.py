@@ -12,14 +12,36 @@ from typing import Any, Literal
 
 from . import _native
 from ._schema import parameters_schema
-from .models import Model
+from .models import Model, Speech
+from .vad import Vad
 
-__all__ = ["Agent", "Change", "Context", "Models", "TaskContext"]
+__all__ = ["Agent", "Change", "Context", "Models", "TaskContext", "Utterance"]
 
 Lane = Literal["control", "responsive", "perception", "background"]
 Survives = Literal["turn", "interrupt", "detach"]
 Handler = Callable[["Context", "Change"], Awaitable[None]]
 TaskFn = Callable[..., Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class Utterance:
+    """Speech detected on an input audio track, handed to ``@agent.transcriber``.
+
+    ``pcm`` is mono signed 16-bit little-endian audio at ``sample_rate`` Hz (16 kHz). It
+    covers the speech plus about 300 ms before it. ``start`` and ``end`` are seconds on the
+    track's clock.
+    """
+
+    track_id: str
+    pcm: bytes
+    sample_rate: int
+    start: float
+    end: float
+
+    @property
+    def duration(self) -> float:
+        """Seconds of detected speech."""
+        return self.end - self.start
 
 
 @dataclass(frozen=True)
@@ -186,14 +208,24 @@ class Agent:
         instructions: str = "",
         slow: Model | None = None,
         models: Mapping[str, Model] | None = None,
+        speech: Speech | None = None,
+        vad: Vad | None = None,
     ) -> None:
-        """Creates an agent; register tools, handlers and tasks before running it."""
+        """Creates an agent; register tools, handlers and tasks before running it.
+
+        With ``speech``, replies are spoken to clients that negotiate ``audio.output``. ``vad``
+        detects speech on microphone tracks; the default energy detector needs no model but
+        takes any steady sound for speech (see :func:`semafore.vad.silero`).
+        """
         self.name = name
         self.instructions = instructions
         self.models = Models(fast=model, slow=slow or model, extra=dict(models or {}))
+        self.speech = speech
+        self.vad = vad
         self._tools: dict[str, _Tool] = {}
         self._handlers: list[tuple[str, Handler]] = []
         self._tasks: dict[str, TaskFn] = {}
+        self._transcriber: Callable[[Context, Utterance], Awaitable[str | None]] | None = None
         self._log = logging.getLogger(f"semafore.agent.{name}")
 
     # ---- registration --------------------------------------------------------------------
@@ -244,6 +276,22 @@ class Agent:
 
         return register
 
+    def transcriber(
+        self, fn: Callable[[Context, Utterance], Awaitable[str | None]]
+    ) -> Callable[[Context, Utterance], Awaitable[str | None]]:
+        """Turns each detected utterance on an audio track into user text.
+
+        Returning text starts a user turn, exactly like a typed message; returning ``None``
+        or blank text ignores the utterance. Without a transcriber, speech is still detected,
+        reported (``input.speech``) and interrupts the agent, but never becomes a turn.
+        """
+        if not inspect.iscoroutinefunction(fn):
+            raise TypeError("the transcriber must be an async function")
+        if self._transcriber is not None:
+            raise ValueError("an agent has one transcriber")
+        self._transcriber = fn
+        return fn
+
     def task(self, fn: TaskFn) -> str:
         """Registers ``fn`` as a task and returns its name. ``spawn`` does this for you."""
         if not inspect.iscoroutinefunction(fn):
@@ -260,8 +308,38 @@ class Agent:
         tools = json.dumps([t.spec() for t in self._tools.values()])
         watched = sorted({p for p, _ in self._handlers})
         return _native.AgentSpec(
-            self.models.fast._native, self, loop, self.instructions, tools, watched, revision
+            self.models.fast._native,
+            self,
+            loop,
+            self.instructions,
+            tools,
+            watched,
+            revision,
+            self._transcriber is not None,
+            self.speech._native if self.speech is not None else None,
+            self.vad._native if self.vad is not None else None,
         )
+
+    async def _transcribe(
+        self,
+        track_id: str,
+        pcm: bytes,
+        sample_rate: int,
+        start_us: int,
+        end_us: int,
+        session: _native.Session,
+    ) -> str:
+        if self._transcriber is None:
+            return json.dumps(None)
+        utterance = Utterance(track_id, pcm, sample_rate, start_us / 1e6, end_us / 1e6)
+        try:
+            text = await self._transcriber(Context(self, session), utterance)
+        except Exception:
+            self._log.exception("transcriber failed on %s", track_id)
+            raise
+        if text is not None and not isinstance(text, str):
+            raise TypeError("the transcriber must return str or None")
+        return json.dumps(text)
 
     async def _call_tool(self, name: str, args_json: str, session: _native.Session) -> str:
         tool = self._tools.get(name)

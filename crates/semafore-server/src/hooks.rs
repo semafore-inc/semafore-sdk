@@ -69,6 +69,18 @@ pub trait AgentHooks: Send + Sync + 'static {
         Box::pin(async {})
     }
 
+    /// Turns a detected utterance into user text. `Ok(Some(text))` starts a user turn;
+    /// `Ok(None)` ignores the utterance. Without an override, speech is detected and reported
+    /// (`input.speech`, barge-in) but never becomes a turn.
+    fn transcribe(
+        &self,
+        utterance: crate::audio::Utterance,
+        session: SessionHandle,
+    ) -> BoxFuture<Result<Option<String>, String>> {
+        let _ = (utterance, session);
+        Box::pin(async { Ok(None) })
+    }
+
     /// Runs a spawned task. The outcome is fenced by the reducer on the task's dependencies.
     fn run_task(&self, task: TaskRun, session: SessionHandle) -> BoxFuture<TaskOutcome> {
         let _ = session;

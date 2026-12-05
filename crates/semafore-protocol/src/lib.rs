@@ -10,12 +10,36 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod binary;
 mod negotiate;
 
 pub use negotiate::{Supported, negotiate};
 
 /// Protocol version spoken by this crate.
 pub const PROTOCOL_VERSION: &str = "1.0";
+
+/// Optional feature: the client reports playout with `playback.ack`, and interrupted output
+/// is trimmed to the played prefix. Without it, playout is reported as unknown.
+pub const FEATURE_PLAYBACK_ACK: &str = "playback.ack";
+
+/// Optional feature: the client streams microphone audio on binary frames after `track.open`.
+/// The runtime detects speech, reports `input.speech`, interrupts output on barge-in and turns
+/// each transcribed utterance into a user turn.
+pub const FEATURE_AUDIO_INPUT: &str = "audio.input";
+
+/// Optional feature: the runtime speaks its replies. Each `output.delta` chunk is followed by
+/// that chunk's synthesized audio on binary frames (see [`binary::OutputAudioFrame`]), in the
+/// format announced as `audio_output` in `runtime.welcome`. With `playback.ack`, the client
+/// acknowledges a chunk once its audio finished playing.
+pub const FEATURE_AUDIO_OUTPUT: &str = "audio.output";
+
+/// Optional feature: Opus audio. The client may open input tracks with codec `opus` (one Opus
+/// packet per binary frame, at a rate in [`OPUS_SAMPLE_RATES`]), and spoken output is sent as
+/// Opus packets instead of PCM.
+pub const FEATURE_AUDIO_OPUS: &str = "audio.opus";
+
+/// Sample rates an Opus track may declare.
+pub const OPUS_SAMPLE_RATES: [u32; 5] = [8_000, 12_000, 16_000, 24_000, 48_000];
 
 /// Client handshake, sent over an admitted transport before any runtime envelope.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -77,6 +101,37 @@ pub enum ClientMessage {
     TaskCancel(TaskCancel),
     #[serde(rename = "runtime.replay")]
     RuntimeReplay(RuntimeReplay),
+    #[serde(rename = "playback.ack")]
+    PlaybackAck(PlaybackAck),
+    #[serde(rename = "track.open")]
+    TrackOpen(TrackOpen),
+    #[serde(rename = "track.close")]
+    TrackClose(TrackClose),
+}
+
+/// Opens an input media track. Its frames then arrive as binary frames tagged `binary_id`
+/// (see [`binary`]), with a sequence number starting at 1.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TrackOpen {
+    pub track_id: String,
+    pub binary_id: u16,
+    pub codec: AudioCodec,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCodec {
+    /// Interleaved signed 16-bit little-endian PCM.
+    PcmS16le,
+    /// Opus (RFC 6716), one packet per binary frame. Requires `audio.opus`.
+    Opus,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TrackClose {
+    pub track_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -108,6 +163,18 @@ pub struct InteractionInterrupt {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TaskCancel {
     pub task_id: String,
+}
+
+/// Client attestation that output chunks finished playing (ADR-011 range semantics).
+///
+/// Ranges are inclusive and must advance the played prefix contiguously: `chunk_start_seq`
+/// is one past the last acknowledged chunk and `chunk_end_seq` is at most the last chunk sent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PlaybackAck {
+    pub output_id: String,
+    pub generation: u64,
+    pub chunk_start_seq: u64,
+    pub chunk_end_seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -151,6 +218,8 @@ pub enum ServerMessage {
     RuntimeSnapshot(RuntimeSnapshot),
     #[serde(rename = "runtime.error")]
     RuntimeError(RuntimeError),
+    #[serde(rename = "input.speech")]
+    InputSpeech(InputSpeech),
 }
 
 impl ServerMessage {
@@ -166,8 +235,27 @@ impl ServerMessage {
             Self::OutputInvalidated(_) => "output.invalidated",
             Self::RuntimeSnapshot(_) => "runtime.snapshot",
             Self::RuntimeError(_) => "runtime.error",
+            Self::InputSpeech(_) => "input.speech",
         }
     }
+}
+
+/// Speech detected on an input audio track. Times are microseconds of that track's audio.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct InputSpeech {
+    pub track_id: String,
+    pub state: SpeechState,
+    pub start_us: u64,
+    /// End of the last speech frame, on `ended`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_us: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechState {
+    Started,
+    Ended,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -179,6 +267,19 @@ pub struct RuntimeWelcome {
     pub revision: Option<String>,
     pub limits: Limits,
     pub command_window: CommandWindow,
+    /// Format of spoken output, present when `audio.output` was negotiated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_output: Option<AudioOutputFormat>,
+}
+
+/// Format of the runtime's output audio frames.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AudioOutputFormat {
+    /// `binary_id` in the header of every output audio frame.
+    pub binary_id: u16,
+    pub codec: AudioCodec,
+    pub sample_rate: u32,
+    pub channels: u16,
 }
 
 /// Bounds the runtime enforces. Defaults are the Plan 29 D2 prototype CPU limits.
@@ -191,6 +292,13 @@ pub struct Limits {
     pub visual_samples_per_second: u32,
     pub visual_max_age_ms: u32,
     pub max_background_tasks: u32,
+    /// Input audio tracks open at once (with `audio.input`).
+    #[serde(default = "default_audio_tracks")]
+    pub max_audio_tracks: u32,
+}
+
+fn default_audio_tracks() -> u32 {
+    1
 }
 
 impl Default for Limits {
@@ -203,6 +311,7 @@ impl Default for Limits {
             visual_samples_per_second: 1,
             visual_max_age_ms: 2_000,
             max_background_tasks: 1,
+            max_audio_tracks: default_audio_tracks(),
         }
     }
 }
@@ -312,6 +421,10 @@ pub struct OutputInvalidated {
     /// Last chunk of the closed output that was sent, if an output was active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sent_chunk_seq: Option<u64>,
+    /// Last chunk the client acknowledged as played, when `playback.ack` was negotiated.
+    /// Absent means playout is unknown. The runtime keeps only this prefix in history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_played_chunk_seq: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -320,6 +433,8 @@ pub enum InvalidationReason {
     UserInterrupt,
     /// A new user turn arrived while the previous output was active.
     Superseded,
+    /// The user spoke over live output on an audio track.
+    BargeIn,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -356,6 +471,10 @@ pub enum ErrorCode {
     ControlOverflow,
     /// The responsive model failed while producing an output.
     ModelFailed,
+    /// A `playback.ack` was not negotiated, skipped chunks, or covered chunks never sent.
+    InvalidPlaybackAck,
+    /// A `track.open` or binary media frame was refused (feature, codec, format or ID).
+    InvalidTrack,
     Internal,
 }
 

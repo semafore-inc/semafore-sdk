@@ -5,13 +5,19 @@
 //! `runtime.hello` negotiation. Agent behaviour plugs in through [`AgentHooks`], which the
 //! Python binding implements.
 
+mod audio;
 mod driver;
 mod hooks;
+mod speech;
 mod ws;
 
-pub use driver::{Session, SessionExit, SessionOptions, start_session};
+pub use audio::{AudioOptions, MediaPacket, Utterance, VadChoice};
+pub use driver::{Session, SessionExit, SessionOptions, start_session, start_session_with_speech};
 pub use hooks::{AgentHooks, Change, NoHooks, SessionError, SessionHandle, TaskRun, key_matches};
-pub use ws::{RESIDENT_EPOCH_HEADER, RESIDENT_SESSION_HEADER, Runtime, router, serve};
+pub use speech::SpeechOptions;
+pub use ws::{
+    OUTPUT_AUDIO_BINARY_ID, RESIDENT_EPOCH_HEADER, RESIDENT_SESSION_HEADER, Runtime, router, serve,
+};
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 

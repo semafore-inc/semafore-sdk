@@ -11,16 +11,26 @@
 //!
 //! Cancellation ([`Effect::CancelGeneration`], [`Effect::CancelTask`]) only saves compute.
 
-use crate::context::{ContextStore, Dep, Key, Version};
+mod media;
+mod playback;
+mod speech;
+mod types;
+
+pub use media::{AudioTrack, SpeechSignal};
+use playback::Playback;
+use speech::Speaking;
+pub use types::{Effect, Event, TaskOutcome, TaskSpec};
+
+use crate::context::{ContextStore, Key, Version};
 use crate::ledger::{AttachmentGate, CommandLedger, LedgerOutcome};
 use crate::task::{Lane, Survives, TaskId, TaskRecord, parse_task_id, task_wire_id};
 use semafore_protocol::{
-    ClientFrame, ClientMessage, CommandAck, ErrorCode, GapReason, InvalidationReason, Limits,
-    ObservationData, ObservationGap, ObservationSubmit, OutputCompleted, OutputDelta,
-    OutputInvalidated, PROTOCOL_VERSION, RetryScope, RuntimeError, RuntimeSnapshot, RuntimeWelcome,
-    ServerFrame, ServerMessage, TaskState,
+    AudioOutputFormat, ClientFrame, ClientMessage, CommandAck, ErrorCode, FEATURE_AUDIO_OUTPUT,
+    FEATURE_PLAYBACK_ACK, GapReason, InvalidationReason, Limits, ObservationData, ObservationGap,
+    ObservationSubmit, OutputCompleted, OutputDelta, OutputInvalidated, PROTOCOL_VERSION,
+    RetryScope, RuntimeError, RuntimeSnapshot, RuntimeWelcome, ServerFrame, ServerMessage,
+    TaskState,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -35,6 +45,9 @@ pub struct SessionConfig {
     pub limits: Limits,
     pub command_window_ttl_ms: u64,
     pub max_commands: usize,
+    /// Format of spoken output. Speech is enabled when this is set and `audio.output` was
+    /// negotiated; the runtime sets it from its speech model.
+    pub audio_output: Option<AudioOutputFormat>,
 }
 
 impl SessionConfig {
@@ -48,125 +61,9 @@ impl SessionConfig {
             limits: Limits::default(),
             command_window_ttl_ms: 10 * 60 * 1000,
             max_commands: 256,
+            audio_output: None,
         }
     }
-}
-
-/// A task requested by agent code (a handler's `ctx.spawn`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TaskSpec {
-    pub name: String,
-    /// Context keys the task reads. Their current versions become its dependencies.
-    #[serde(default)]
-    pub reads: Vec<Key>,
-    #[serde(default = "default_lane")]
-    pub lane: Lane,
-    /// Deadline relative to spawn time.
-    #[serde(default)]
-    pub deadline_ms: Option<u64>,
-    #[serde(default)]
-    pub survives: Survives,
-    /// Opaque arguments handed back to the runtime in [`Effect::StartTask`].
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub args: Value,
-}
-
-fn default_lane() -> Lane {
-    Lane::Background
-}
-
-/// What a finished task produced.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TaskOutcome {
-    /// Commit `value` under `key`, fenced on the task's dependencies.
-    Commit {
-        key: Key,
-        value: Value,
-    },
-    /// Finished with nothing to commit.
-    Done,
-    Failed {
-        reason: String,
-    },
-}
-
-/// Inputs to the reducer.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum Event {
-    /// A frame from the attached client.
-    Client {
-        frame: ClientFrame,
-    },
-    /// A chunk from the responsive model for `output_id`.
-    OutputChunk {
-        output_id: String,
-        generation: u64,
-        text: String,
-    },
-    /// The responsive model finished `output_id`.
-    OutputDone {
-        output_id: String,
-        generation: u64,
-    },
-    SpawnTask {
-        spec: TaskSpec,
-    },
-    TaskFinished {
-        task_id: TaskId,
-        outcome: TaskOutcome,
-    },
-    /// Unconditional write from perception or agent code.
-    Commit {
-        key: Key,
-        value: Value,
-    },
-    /// Time advanced; checks deadlines.
-    Tick,
-    /// The responsive model failed while producing `output_id`.
-    OutputFailed {
-        output_id: String,
-        generation: u64,
-        reason: String,
-    },
-    /// The transport refused something from the client before it reached the reducer
-    /// (malformed frame, oversized frame). Reported as `runtime.error`.
-    Reject {
-        code: ErrorCode,
-        message: String,
-    },
-}
-
-/// Outputs of the reducer, executed by the runtime.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Effect {
-    /// Deliver a reliable event to the client.
-    Send(ServerFrame),
-    /// Best-effort: stop producing output for a closed generation.
-    CancelGeneration { generation: u64 },
-    /// Ask the responsive model for a new output in the current generation.
-    Respond {
-        output_id: String,
-        generation: u64,
-        context_version: u64,
-    },
-    /// Run a task. Its result returns as [`Event::TaskFinished`].
-    StartTask {
-        task_id: TaskId,
-        name: String,
-        deps: Vec<Dep>,
-        lane: Lane,
-        args: Value,
-    },
-    /// Best-effort: stop a task's execution.
-    CancelTask { task_id: TaskId },
-    /// A key changed; runs `on(key)` handlers.
-    ContextChanged {
-        key: Key,
-        version: Version,
-        context_version: u64,
-    },
 }
 
 /// Counters for drops and fences, reported through metrics.
@@ -176,6 +73,8 @@ pub struct Counters {
     pub fenced_results: u64,
     pub gaps_reported: u64,
     pub duplicate_commands: u64,
+    /// Output audio frames dropped by the egress fence or out of chunk order.
+    pub fenced_audio: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +87,12 @@ struct ActiveOutput {
 
 pub struct SessionReducer {
     cfg: SessionConfig,
+    audio_tracks: BTreeMap<String, AudioTrack>,
+    playback_enabled: bool,
+    playback: Option<Playback>,
+    audio_output: Option<AudioOutputFormat>,
+    speaking: Option<Speaking>,
+    audio_seq: u32,
     gate: AttachmentGate,
     ledger: CommandLedger,
     context: ContextStore,
@@ -209,6 +114,15 @@ impl SessionReducer {
         let ledger =
             CommandLedger::new("cw_1", now_ms, cfg.command_window_ttl_ms, cfg.max_commands);
         Self {
+            playback_enabled: cfg.features.iter().any(|f| f == FEATURE_PLAYBACK_ACK),
+            audio_tracks: BTreeMap::new(),
+            playback: None,
+            audio_output: cfg
+                .audio_output
+                .clone()
+                .filter(|_| cfg.features.iter().any(|f| f == FEATURE_AUDIO_OUTPUT)),
+            speaking: None,
+            audio_seq: 0,
             gate: AttachmentGate::new(cfg.attachment_epoch),
             ledger,
             context: ContextStore::new(),
@@ -225,6 +139,19 @@ impl SessionReducer {
             out: Vec::new(),
             cfg,
         }
+    }
+
+    /// True while output is streaming, its audio is still being sent or, with `playback.ack`,
+    /// it is still unplayed. Barge-in applies only then.
+    pub fn output_live(&self) -> bool {
+        self.active_output.is_some()
+            || self.playback.as_ref().is_some_and(Playback::unplayed)
+            || self.speaking.as_ref().is_some_and(Speaking::pending)
+    }
+
+    /// The negotiated spoken-output format, when replies are spoken.
+    pub fn audio_output(&self) -> Option<&AudioOutputFormat> {
+        self.audio_output.as_ref()
     }
 
     pub fn generation(&self) -> u64 {
@@ -255,6 +182,7 @@ impl SessionReducer {
             revision: self.cfg.revision.clone(),
             limits: self.cfg.limits.clone(),
             command_window: self.ledger.window(now_ms),
+            audio_output: self.audio_output.clone(),
         });
         self.send(msg);
         std::mem::take(&mut self.out)
@@ -283,6 +211,26 @@ impl SessionReducer {
                 reason,
             } => self.on_output_failed(&output_id, generation, &reason),
             Event::Reject { code, message } => self.error(code, &message, RetryScope::None),
+            Event::Speech { track_id, signal } => self.on_speech(&track_id, signal),
+            Event::Utterance {
+                track_id,
+                text,
+                start_us,
+                end_us,
+            } => self.on_utterance(&track_id, text, start_us, end_us),
+            Event::MediaGap {
+                track_id,
+                from_seq,
+                to_seq,
+                reason,
+            } => self.on_media_gap(track_id, from_seq, to_seq, reason),
+            Event::OutputAudio {
+                output_id,
+                generation,
+                chunk_seq,
+                last,
+                payload,
+            } => self.on_output_audio(&output_id, generation, chunk_seq, last, &payload),
         }
         std::mem::take(&mut self.out)
     }
@@ -347,6 +295,9 @@ impl SessionReducer {
             ClientMessage::InteractionInterrupt(i) => self.on_interrupt(i.generation),
             ClientMessage::TaskCancel(c) => self.on_task_cancel(&c.task_id),
             ClientMessage::RuntimeReplay(_) => self.on_replay(),
+            ClientMessage::PlaybackAck(ack) => self.on_playback_ack(&ack),
+            ClientMessage::TrackOpen(open) => self.on_track_open(open),
+            ClientMessage::TrackClose(close) => self.on_track_close(&close.track_id),
         };
         if let Some(id) = command_id {
             self.ledger.complete(&id, result.clone());
@@ -430,10 +381,9 @@ impl SessionReducer {
     // ---- turns and output -------------------------------------------------------------
 
     fn new_turn(&mut self) {
-        let reason = self
-            .active_output
-            .as_ref()
-            .map(|_| InvalidationReason::Superseded);
+        let still_playing = self.playback.as_ref().is_some_and(Playback::unplayed);
+        let reason = (self.active_output.is_some() || still_playing)
+            .then_some(InvalidationReason::Superseded);
         self.advance_generation(reason);
         let output_id = format!("out_{}", self.next_output);
         self.next_output += 1;
@@ -444,6 +394,23 @@ impl SessionReducer {
             context_version,
             chunk_seq: 0,
         });
+        if self.audio_output.is_some() {
+            self.speaking = Some(Speaking {
+                output_id: output_id.clone(),
+                generation: self.generation,
+                text_through: 0,
+                audio_through: 0,
+                text_done: false,
+            });
+        }
+        if self.playback_enabled {
+            self.playback = Some(Playback {
+                output_id: output_id.clone(),
+                generation: self.generation,
+                sent_through: 0,
+                played_through: 0,
+            });
+        }
         self.out.push(Effect::Respond {
             output_id,
             generation: self.generation,
@@ -455,13 +422,22 @@ impl SessionReducer {
     fn advance_generation(&mut self, reason: Option<InvalidationReason>) {
         let closed = self.generation;
         self.generation += 1;
-        let last_sent = self.active_output.take().map(|o| o.chunk_seq);
+        let active = self.active_output.take();
+        let playback = self.playback.take();
+        let speaking = self.speaking.take().filter(Speaking::pending);
+        // A completed output that is still playing, or still being spoken, reports its sent
+        // prefix too.
+        let last_sent = active
+            .map(|o| o.chunk_seq)
+            .or_else(|| playback.as_ref().map(|p| p.sent_through))
+            .or_else(|| speaking.map(|s| s.text_through));
         if let Some(reason) = reason {
             self.send(ServerMessage::OutputInvalidated(OutputInvalidated {
                 generation: closed,
                 next_generation: self.generation,
                 reason,
                 last_sent_chunk_seq: last_sent,
+                last_played_chunk_seq: playback.map(|p| p.played_through),
             }));
         }
         self.out
@@ -487,6 +463,12 @@ impl SessionReducer {
             return;
         };
         o.chunk_seq += 1;
+        if let Some(p) = self.playback.as_mut() {
+            p.sent_through = o.chunk_seq;
+        }
+        if let Some(s) = self.speaking.as_mut() {
+            s.text_through = o.chunk_seq;
+        }
         let delta = OutputDelta {
             output_id: o.output_id.clone(),
             generation: o.generation,
@@ -508,6 +490,9 @@ impl SessionReducer {
         let Some(o) = self.active_output.take() else {
             return;
         };
+        if let Some(s) = self.speaking.as_mut() {
+            s.text_done = true;
+        }
         self.send(ServerMessage::OutputCompleted(OutputCompleted {
             output_id: o.output_id,
             generation: o.generation,
@@ -525,6 +510,10 @@ impl SessionReducer {
             return;
         }
         self.active_output = None;
+        // Audio already owed for sent chunks still plays out; no more text will come.
+        if let Some(s) = self.speaking.as_mut() {
+            s.text_done = true;
+        }
         self.error(
             ErrorCode::ModelFailed,
             &format!("{output_id}: {reason}"),

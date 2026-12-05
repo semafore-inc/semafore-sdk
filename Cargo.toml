@@ -6,6 +6,7 @@ members = [
     "crates/semafore-core",
     "crates/semafore-models",
     "crates/semafore-server",
+    "crates/semafore-media",
 ]
 
 [workspace.package]
@@ -20,6 +21,7 @@ semafore-protocol = { path = "crates/semafore-protocol", version = "0.1.0" }
 semafore-core = { path = "crates/semafore-core", version = "0.1.0" }
 semafore-models = { path = "crates/semafore-models", version = "0.1.0" }
 semafore-server = { path = "crates/semafore-server", version = "0.1.0" }
+semafore-media = { path = "crates/semafore-media", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1"
@@ -33,6 +35,8 @@ reqwest = { version = "0.13", features = ["json", "stream"] }
 axum = { version = "0.8", features = ["ws"] }
 tokio-tungstenite = "0.29"
 tracing = "0.1"
+opus = "0.4"
+tract-onnx = "0.23"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

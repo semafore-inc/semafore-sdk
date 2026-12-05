@@ -11,11 +11,17 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tokio_util::sync::CancellationToken;
 
-/// Text frames in and out of one WebSocket connection.
+/// A received frame: JSON text, or a binary media frame (output audio).
+enum Incoming {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// Text frames in and out of one WebSocket connection, plus binary media frames both ways.
 #[pyclass(name = "Client", module = "semafore._native", frozen)]
 pub struct PyClient {
-    outgoing: mpsc::Sender<String>,
-    incoming: Arc<Mutex<mpsc::Receiver<String>>>,
+    outgoing: mpsc::Sender<Message>,
+    incoming: Arc<Mutex<mpsc::Receiver<Incoming>>>,
     closed: CancellationToken,
 }
 
@@ -40,8 +46,8 @@ impl PyClient {
                 .await
                 .map_err(runtime_err)?;
             let (mut sink, mut stream) = ws.split();
-            let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
-            let (in_tx, in_rx) = mpsc::channel::<String>(4096);
+            let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
+            let (in_tx, in_rx) = mpsc::channel::<Incoming>(4096);
             let closed = CancellationToken::new();
             let token = closed.clone();
             tokio::spawn(async move {
@@ -52,21 +58,26 @@ impl PyClient {
                             break;
                         }
                         out = out_rx.recv() => {
-                            let Some(text) = out else { break };
-                            if sink.send(Message::Text(text.into())).await.is_err() {
+                            let Some(msg) = out else { break };
+                            if sink.send(msg).await.is_err() {
                                 break;
                             }
                         }
                         msg = stream.next() => match msg {
                             Some(Ok(Message::Text(t))) => {
-                                if in_tx.send(t.to_string()).await.is_err() {
+                                if in_tx.send(Incoming::Text(t.to_string())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Binary(b))) => {
+                                if in_tx.send(Incoming::Binary(b.to_vec())).await.is_err() {
                                     break;
                                 }
                             }
                             Some(Ok(Message::Close(frame))) => {
                                 let reason = frame.map(|f| f.reason.to_string()).unwrap_or_default();
                                 let close = serde_json::json!({"type": "transport.closed", "reason": reason});
-                                let _ = in_tx.send(close.to_string()).await;
+                                let _ = in_tx.send(Incoming::Text(close.to_string())).await;
                                 break;
                             }
                             Some(Ok(_)) => {}
@@ -87,15 +98,32 @@ impl PyClient {
     /// Queues a text frame. Raises if the connection is closed or 256 frames are queued.
     fn send(&self, text: String) -> PyResult<()> {
         self.outgoing
-            .try_send(text)
+            .try_send(Message::Text(text.into()))
             .map_err(|e| PyRuntimeError::new_err(format!("cannot send: {e}")))
     }
 
-    /// The next text frame, or `None` once the connection is closed.
+    /// Queues a binary frame, such as an audio frame built by `encode_audio_frame`.
+    fn send_bytes(&self, data: Vec<u8>) -> PyResult<()> {
+        self.outgoing
+            .try_send(Message::Binary(data.into()))
+            .map_err(|e| PyRuntimeError::new_err(format!("cannot send: {e}")))
+    }
+
+    /// The next frame: `str` for JSON, `bytes` for a binary media frame, or `None` once the
+    /// connection is closed.
     fn recv<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let incoming = self.incoming.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            Ok(incoming.lock().await.recv().await)
+            let next = incoming.lock().await.recv().await;
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                Ok(match next {
+                    None => py.None(),
+                    Some(Incoming::Text(t)) => t.into_pyobject(py)?.into_any().unbind(),
+                    Some(Incoming::Binary(b)) => {
+                        pyo3::types::PyBytes::new(py, &b).into_any().unbind()
+                    }
+                })
+            })
         })
     }
 

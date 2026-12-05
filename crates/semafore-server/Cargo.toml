@@ -7,9 +7,14 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# Silero VAD (`VadChoice::Silero`) through tract.
+silero = ["semafore-media/silero"]
+
 [dependencies]
 semafore-core.workspace = true
 semafore-models.workspace = true
+semafore-media.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
