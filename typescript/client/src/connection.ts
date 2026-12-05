@@ -1,0 +1,423 @@
+/** One attached session with a Semafore agent over WebSocket. */
+
+import {
+  type AudioCodec,
+  type AudioOutputFormat,
+  decodeOutputAudio,
+  encodeAudioFrame,
+  Feature,
+  floatToPcm16,
+  type OutputAudio,
+  PROTOCOL_VERSION,
+  ProtocolError,
+  type RuntimeErrorPayload,
+  type ServerFrame,
+  type Welcome,
+} from "./protocol.ts";
+
+/** A JSON frame from the runtime, or a decoded spoken-reply frame. */
+export type Frame = ServerFrame | { type: "output.audio"; payload: OutputAudio };
+
+export interface ConnectOptions {
+  /** Features the session must have; the runtime refuses the session otherwise. */
+  required?: readonly string[];
+  /** Features to use when the runtime offers them. */
+  optional?: readonly string[];
+  /**
+   * Session grant from your backend, for agents hosted on Semafore. Browsers cannot set
+   * headers on a WebSocket, so it travels as the reserved `sema-grant.<grant>` subprotocol,
+   * which the gateway removes before the agent sees the request.
+   */
+  grant?: string;
+  /** Milliseconds to wait for the socket and `runtime.welcome`. Default 10 000. */
+  timeoutMs?: number;
+  /** WebSocket implementation; defaults to the global one (browsers, Node 22+). */
+  WebSocket?: WebSocketLike;
+}
+
+/** The parts of the WebSocket constructor this client uses. */
+export type WebSocketLike = new (url: string, protocols?: string | string[]) => WebSocket;
+
+/** The runtime refused the session or reported an error. */
+export class RuntimeRefused extends Error {
+  override name = "RuntimeRefused";
+  readonly code: string;
+  readonly error: RuntimeErrorPayload;
+
+  constructor(error: RuntimeErrorPayload) {
+    super(`${error.code}: ${error.message}`);
+    this.code = error.code;
+    this.error = error;
+  }
+}
+
+export interface AudioTrackOptions {
+  sampleRate?: number;
+  channels?: number;
+  codec?: AudioCodec;
+}
+
+/** An open input audio track. Send `s16le` PCM (or Opus packets) in its declared format. */
+export class AudioTrack {
+  readonly trackId: string;
+  readonly binaryId: number;
+  readonly sampleRate: number;
+  readonly channels: number;
+  readonly codec: AudioCodec;
+  #conn: AgentConnection;
+  #seq = 0;
+  #closed = false;
+
+  constructor(conn: AgentConnection, trackId: string, binaryId: number, opts: Required<AudioTrackOptions>) {
+    this.#conn = conn;
+    this.trackId = trackId;
+    this.binaryId = binaryId;
+    this.sampleRate = opts.sampleRate;
+    this.channels = opts.channels;
+    this.codec = opts.codec;
+  }
+
+  /** Sends interleaved `s16le` PCM (20 ms per call is typical), or one Opus packet. */
+  sendPcm(data: Uint8Array): void {
+    if (this.#closed) {
+      throw new ProtocolError(`track ${this.trackId} is closed`);
+    }
+    if (this.codec === "pcm_s16le" && data.length % (2 * this.channels) !== 0) {
+      throw new ProtocolError("PCM must hold whole 16-bit sample frames");
+    }
+    this.#seq += 1;
+    this.#conn._sendBinary(encodeAudioFrame(this.binaryId, this.#seq, data));
+  }
+
+  /** Sends float samples in [-1, 1] as `s16le` PCM. */
+  sendFloat(samples: Float32Array): void {
+    this.sendPcm(floatToPcm16(samples));
+  }
+
+  /** Closes the track; an utterance in progress is discarded. Returns the command ID. */
+  close(): string {
+    this.#closed = true;
+    return this.#conn._command("track.close", { track_id: this.trackId });
+  }
+}
+
+/** One attached session. Open it with {@link connectAgent}. */
+export class AgentConnection implements AsyncIterable<Frame> {
+  readonly welcome: Welcome;
+  readonly sessionId: string;
+  readonly attachmentEpoch: number;
+  readonly features: readonly string[];
+  readonly limits: Readonly<Record<string, number>>;
+  /** Format of spoken replies when `audio.output` was negotiated. */
+  readonly audioOutput: AudioOutputFormat | undefined;
+  /** Highest output generation seen; {@link interrupt} targets it by default. */
+  generation = 0;
+
+  #ws: WebSocket;
+  #commandWindow: string;
+  #commands = 0;
+  #tracks = 0;
+  #trackSeq = new Map<string, number>();
+  #started = Date.now();
+  #queue: Frame[] = [];
+  #waiters: Array<(frame: Frame | null) => void> = [];
+  #closed = false;
+  #closeReason: string | undefined;
+
+  /** Use {@link connectAgent}. */
+  constructor(ws: WebSocket, welcome: Welcome) {
+    this.#ws = ws;
+    this.welcome = welcome;
+    this.sessionId = welcome.session_id;
+    this.attachmentEpoch = welcome.attachment_epoch;
+    this.features = welcome.payload.features ?? [];
+    this.limits = welcome.payload.limits ?? {};
+    this.audioOutput = welcome.payload.audio_output;
+    this.#commandWindow = welcome.payload.command_window.id;
+    ws.onmessage = (ev: MessageEvent) => this.#onMessage(ev.data);
+    ws.onclose = (ev: CloseEvent) => this.#onClose(ev.reason || `closed (${ev.code})`);
+    ws.onerror = () => this.#onClose("connection error");
+  }
+
+  has(feature: string): boolean {
+    return this.features.includes(feature);
+  }
+
+  /** Why the connection closed, once it has. */
+  get closeReason(): string | undefined {
+    return this.#closeReason;
+  }
+
+  // ---- sending ---------------------------------------------------------------------------
+
+  /** Sends a user turn. */
+  sendText(text: string, track = "user"): void {
+    this.#observe(track, { kind: "text", text });
+  }
+
+  /** Sends a structured observation, such as a camera sample's description. */
+  sendJson(value: unknown, track: string): void {
+    this.#observe(track, { kind: "json", value });
+  }
+
+  /** Interrupts the current output. Returns the command ID echoed in `command.ack`. */
+  interrupt(generation: number = this.generation): string {
+    return this._command("interaction.interrupt", { generation });
+  }
+
+  /** Asks the runtime to cancel a task. Returns the command ID. */
+  cancelTask(taskId: string): string {
+    return this._command("task.cancel", { task_id: taskId });
+  }
+
+  /**
+   * Reports chunks `start..=end` of an output as played (needs `playback.ack`). Ranges must
+   * continue the played prefix. An interrupted reply stays in the agent's history only up to
+   * the last acknowledged chunk.
+   */
+  ackPlayed(outputId: string, generation: number, start: number, end: number): void {
+    this.#frame("playback.ack", {
+      output_id: outputId,
+      generation,
+      chunk_start_seq: start,
+      chunk_end_seq: end,
+    });
+  }
+
+  /** Opens an input audio track (needs `audio.input`); stream into it with `sendPcm`. */
+  openAudio(trackId = "mic", opts: AudioTrackOptions = {}): AudioTrack {
+    const full: Required<AudioTrackOptions> = {
+      sampleRate: opts.sampleRate ?? 16_000,
+      channels: opts.channels ?? 1,
+      codec: opts.codec ?? "pcm_s16le",
+    };
+    if (!this.has(Feature.audioInput)) {
+      throw new ProtocolError("the session did not negotiate audio.input");
+    }
+    if (full.codec === "opus" && !this.has(Feature.audioOpus)) {
+      throw new ProtocolError("the session did not negotiate audio.opus");
+    }
+    this.#tracks += 1;
+    this._command("track.open", {
+      track_id: trackId,
+      binary_id: this.#tracks,
+      codec: full.codec,
+      sample_rate: full.sampleRate,
+      channels: full.channels,
+    });
+    return new AudioTrack(this, trackId, this.#tracks, full);
+  }
+
+  close(): void {
+    this.#ws.close(1000);
+  }
+
+  // ---- receiving -------------------------------------------------------------------------
+
+  /** The next frame, or `null` once the connection has closed. */
+  recv(): Promise<Frame | null> {
+    const next = this.#queue.shift();
+    if (next !== undefined) {
+      return Promise.resolve(next);
+    }
+    if (this.#closed) {
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => this.#waiters.push(resolve));
+  }
+
+  async *[Symbol.asyncIterator](): AsyncIterator<Frame> {
+    for (let f = await this.recv(); f !== null; f = await this.recv()) {
+      yield f;
+    }
+  }
+
+  /** Collects `output.delta` text until the output completes or is invalidated. */
+  async reply(): Promise<string> {
+    let text = "";
+    for await (const f of this) {
+      if (f.type === "output.delta") {
+        text += f.payload.text;
+      } else if (f.type === "output.completed" || f.type === "output.invalidated") {
+        break;
+      } else if (f.type === "runtime.error") {
+        throw new RuntimeRefused(f.payload);
+      }
+    }
+    return text;
+  }
+
+  // ---- internals -------------------------------------------------------------------------
+
+  /** @internal */
+  _command(type: string, payload: Record<string, unknown>): string {
+    this.#commands += 1;
+    const id = `cmd_${this.#commands}`;
+    this.#frame(type, payload, id);
+    return id;
+  }
+
+  /** @internal */
+  _sendBinary(bytes: Uint8Array): void {
+    this.#send(bytes);
+  }
+
+  #observe(track: string, data: Record<string, unknown>): void {
+    const seq = (this.#trackSeq.get(track) ?? 0) + 1;
+    this.#trackSeq.set(track, seq);
+    this.#frame("observation.submit", {
+      track_id: track,
+      track_seq: seq,
+      captured_at: Date.now() - this.#started,
+      data,
+    });
+  }
+
+  #frame(type: string, payload: Record<string, unknown>, commandId?: string): void {
+    const frame: Record<string, unknown> = {
+      v: PROTOCOL_VERSION,
+      type,
+      session_id: this.sessionId,
+      attachment_epoch: this.attachmentEpoch,
+      payload,
+    };
+    if (commandId !== undefined) {
+      frame["command_window"] = this.#commandWindow;
+      frame["command_id"] = commandId;
+    }
+    this.#send(JSON.stringify(frame));
+  }
+
+  #send(data: string | Uint8Array): void {
+    if (this.#closed || this.#ws.readyState !== 1) {
+      throw new ProtocolError(`connection is closed${this.#closeReason ? `: ${this.#closeReason}` : ""}`);
+    }
+    this.#ws.send(data as string);
+  }
+
+  #onMessage(data: unknown): void {
+    let frame: Frame;
+    try {
+      frame = parseFrame(data, this.audioOutput?.binary_id);
+    } catch (e) {
+      this.#onClose(`invalid frame from the runtime: ${(e as Error).message}`);
+      this.#ws.close(1002);
+      return;
+    }
+    if (frame.type === "output.delta") {
+      this.generation = Math.max(this.generation, frame.payload.generation);
+    } else if (frame.type === "output.invalidated") {
+      this.generation = Math.max(this.generation, frame.payload.next_generation);
+    }
+    const waiter = this.#waiters.shift();
+    if (waiter) {
+      waiter(frame);
+    } else {
+      this.#queue.push(frame);
+    }
+  }
+
+  #onClose(reason: string): void {
+    if (this.#closed) {
+      return;
+    }
+    this.#closed = true;
+    this.#closeReason = reason;
+    for (const w of this.#waiters.splice(0)) {
+      w(null);
+    }
+  }
+}
+
+function parseFrame(data: unknown, outputBinaryId: number | undefined): Frame {
+  if (typeof data === "string") {
+    const value: unknown = JSON.parse(data);
+    if (typeof value !== "object" || value === null || typeof (value as { type?: unknown }).type !== "string") {
+      throw new ProtocolError("not a frame");
+    }
+    return value as Frame;
+  }
+  const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data)
+    ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+    : undefined;
+  if (bytes === undefined) {
+    throw new ProtocolError("unsupported message data");
+  }
+  const audio = decodeOutputAudio(bytes);
+  if (outputBinaryId !== undefined && audio.binaryId !== outputBinaryId) {
+    throw new ProtocolError(`audio for unknown binary_id ${audio.binaryId}`);
+  }
+  return { type: "output.audio", payload: audio };
+}
+
+/**
+ * Connects, negotiates with `runtime.hello` and returns the attached session.
+ *
+ * ```ts
+ * const conn = await connectAgent("wss://my-agent.example/", {
+ *   optional: ["audio.input", "audio.output", "playback.ack"],
+ * });
+ * conn.sendText("hello");
+ * console.log(await conn.reply());
+ * ```
+ */
+export async function connectAgent(url: string, opts: ConnectOptions = {}): Promise<AgentConnection> {
+  if (!/^wss?:\/\//.test(url)) {
+    throw new ProtocolError("url must start with ws:// or wss://");
+  }
+  const Ctor = opts.WebSocket ?? (globalThis as { WebSocket?: WebSocketLike }).WebSocket;
+  if (Ctor === undefined) {
+    throw new ProtocolError("no WebSocket implementation is available");
+  }
+  const protocols = opts.grant ? [`sema-grant.${opts.grant}`] : [];
+  const ws = new Ctor(url, protocols);
+  ws.binaryType = "arraybuffer";
+  const timeoutMs = opts.timeoutMs ?? 10_000;
+
+  const welcome = await new Promise<Welcome>((resolve, reject) => {
+    const fail = (err: Error): void => {
+      clearTimeout(timer);
+      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+      try {
+        ws.close();
+      } catch {
+        // Already closed.
+      }
+      reject(err);
+    };
+    const timer = setTimeout(() => fail(new Error("timed out connecting to the agent")), timeoutMs);
+    ws.onopen = () => {
+      ws.send(
+        JSON.stringify({
+          v: PROTOCOL_VERSION,
+          type: "runtime.hello",
+          payload: {
+            versions: [PROTOCOL_VERSION],
+            required: [...(opts.required ?? [Feature.textControl])],
+            optional: [...(opts.optional ?? [Feature.taskStatus])],
+          },
+        }),
+      );
+    };
+    ws.onerror = () => fail(new Error("could not connect to the agent"));
+    ws.onclose = (ev: CloseEvent) => fail(new Error(`the agent closed the connection during negotiation (${ev.code})`));
+    ws.onmessage = (ev: MessageEvent) => {
+      let frame: { type?: string; payload?: unknown };
+      try {
+        frame = JSON.parse(String(ev.data)) as { type?: string; payload?: unknown };
+      } catch {
+        fail(new ProtocolError("expected runtime.welcome, got a non-JSON frame"));
+        return;
+      }
+      if (frame.type === "runtime.error") {
+        fail(new RuntimeRefused(frame.payload as RuntimeErrorPayload));
+      } else if (frame.type !== "runtime.welcome") {
+        fail(new ProtocolError(`expected runtime.welcome, got ${frame.type}`));
+      } else {
+        clearTimeout(timer);
+        resolve(frame as Welcome);
+      }
+    };
+  });
+  return new AgentConnection(ws, welcome);
+}

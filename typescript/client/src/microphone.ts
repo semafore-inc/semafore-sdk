@@ -1,0 +1,172 @@
+/**
+ * Microphone capture for the browser: getUserMedia, an AudioWorklet tap, resampling to the
+ * track's rate and 20 ms `s16le` frames on an {@link AudioTrack}. Speech detection, echo
+ * cancellation against the reply and barge-in run in the runtime; the browser's own echo
+ * cancellation stays on by default as a first stage.
+ */
+
+import type { AgentConnection, AudioTrack } from "./connection.ts";
+import { floatToPcm16, Resampler } from "./protocol.ts";
+
+const TAP = `
+class SemaforeTap extends AudioWorkletProcessor {
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (ch && ch.length) this.port.postMessage(ch.slice(0));
+    return true;
+  }
+}
+registerProcessor("semafore-tap", SemaforeTap);
+`;
+
+/** Cuts a stream of samples into frames of a fixed length. */
+export class Framer {
+  readonly size: number;
+  #buf: Float32Array;
+  #len = 0;
+
+  constructor(size: number) {
+    this.size = size;
+    this.#buf = new Float32Array(size);
+  }
+
+  /** Returns every whole frame completed by `samples`. */
+  push(samples: Float32Array): Float32Array[] {
+    const out: Float32Array[] = [];
+    let i = 0;
+    while (i < samples.length) {
+      const n = Math.min(this.size - this.#len, samples.length - i);
+      this.#buf.set(samples.subarray(i, i + n), this.#len);
+      this.#len += n;
+      i += n;
+      if (this.#len === this.size) {
+        out.push(this.#buf.slice());
+        this.#len = 0;
+      }
+    }
+    return out;
+  }
+}
+
+export interface MicrophoneOptions {
+  /** Track ID on the session. Default `mic`. */
+  trackId?: string;
+  /** Rate sent to the runtime. Default 16 000 Hz. */
+  sampleRate?: number;
+  /** Frame length in milliseconds. Default 20. */
+  frameMs?: number;
+  /** Extra `getUserMedia` audio constraints. */
+  constraints?: MediaTrackConstraints;
+  /** Reuse an existing context (one per page is best: it shares the clock with playback). */
+  context?: AudioContext;
+}
+
+/** A live microphone streaming into a session. */
+export class Microphone {
+  readonly track: AudioTrack;
+  readonly context: AudioContext;
+  #stream: MediaStream;
+  #node: AudioWorkletNode;
+  #source: MediaStreamAudioSourceNode;
+  #ownsContext: boolean;
+  #muted = false;
+
+  private constructor(
+    track: AudioTrack,
+    context: AudioContext,
+    stream: MediaStream,
+    node: AudioWorkletNode,
+    source: MediaStreamAudioSourceNode,
+    ownsContext: boolean,
+  ) {
+    this.track = track;
+    this.context = context;
+    this.#stream = stream;
+    this.#node = node;
+    this.#source = source;
+    this.#ownsContext = ownsContext;
+  }
+
+  /** Asks for the microphone and starts streaming. Call from a user gesture. */
+  static async open(conn: AgentConnection, opts: MicrophoneOptions = {}): Promise<Microphone> {
+    const rate = opts.sampleRate ?? 16_000;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        ...opts.constraints,
+      },
+    });
+    const ownsContext = opts.context === undefined;
+    const context = opts.context ?? new AudioContext();
+    try {
+      const url = URL.createObjectURL(new Blob([TAP], { type: "text/javascript" }));
+      try {
+        await context.audioWorklet.addModule(url);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+      const source = context.createMediaStreamSource(stream);
+      const node = new AudioWorkletNode(context, "semafore-tap", { numberOfInputs: 1, numberOfOutputs: 0 });
+      const track = conn.openAudio(opts.trackId ?? "mic", { sampleRate: rate, channels: 1 });
+      const mic = new Microphone(track, context, stream, node, source, ownsContext);
+      const resampler = new Resampler(context.sampleRate, rate);
+      const framer = new Framer(Math.round((rate * (opts.frameMs ?? 20)) / 1000));
+      node.port.onmessage = (ev: MessageEvent<Float32Array>) => {
+        if (mic.#muted) {
+          return;
+        }
+        for (const frame of framer.push(resampler.process(ev.data))) {
+          try {
+            track.sendPcm(floatToPcm16(frame));
+          } catch {
+            mic.close();
+            return;
+          }
+        }
+      };
+      source.connect(node);
+      if (context.state === "suspended") {
+        await context.resume();
+      }
+      return mic;
+    } catch (e) {
+      for (const t of stream.getTracks()) {
+        t.stop();
+      }
+      if (ownsContext) {
+        await context.close();
+      }
+      throw e;
+    }
+  }
+
+  /** Stops sending audio without closing the track. */
+  set muted(value: boolean) {
+    this.#muted = value;
+  }
+
+  get muted(): boolean {
+    return this.#muted;
+  }
+
+  /** Releases the microphone and closes the track. */
+  close(): void {
+    this.#node.port.onmessage = null;
+    this.#source.disconnect();
+    this.#node.disconnect();
+    for (const t of this.#stream.getTracks()) {
+      t.stop();
+    }
+    try {
+      this.track.close();
+    } catch {
+      // The connection is already closed.
+    }
+    if (this.#ownsContext) {
+      void this.context.close();
+    }
+  }
+}

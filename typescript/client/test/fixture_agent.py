@@ -1,0 +1,35 @@
+"""Serves a scripted realtime agent for the TypeScript client tests; prints its URL, then waits.
+
+Run with the SDK's Python environment (`sdk/python/.venv`). The default energy detector takes
+any steady sound for speech, so a test tone is a spoken turn. Exits when stdin closes.
+"""
+
+from __future__ import annotations
+
+import sys
+
+import semafore as sf
+from semafore.testing import serve_in_thread
+
+
+def main() -> None:
+    """Serves until the parent closes stdin."""
+    agent = sf.Agent(
+        "ts-client-fixture",
+        sf.models.echo(),
+        instructions="Fixture.",
+        realtime=sf.models.fake_realtime(
+            [
+                {"kind": "say", "text": "Hello from the agent.", "ms_per_word": 60},
+                {"kind": "say", "text": "I heard you speak.", "ms_per_word": 60},
+                {"kind": "say", "text": " ".join(["long"] * 40), "ms_per_word": 100},
+            ]
+        ),
+    )
+    with serve_in_thread(agent) as url:
+        print(url, flush=True)
+        sys.stdin.read()
+
+
+if __name__ == "__main__":
+    main()
