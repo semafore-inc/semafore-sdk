@@ -9,6 +9,7 @@ mod audio;
 mod driver;
 mod duplex;
 mod hooks;
+mod images;
 mod speech;
 mod ws;
 
@@ -19,6 +20,7 @@ pub use driver::{
 };
 pub use duplex::DuplexOptions;
 pub use hooks::{AgentHooks, Change, NoHooks, SessionError, SessionHandle, TaskRun, key_matches};
+pub use images::{Image, ImagePacket, ImageStore};
 pub use speech::SpeechOptions;
 pub use ws::{
     OUTPUT_AUDIO_BINARY_ID, RESIDENT_EPOCH_HEADER, RESIDENT_SESSION_HEADER, Runtime, router, serve,

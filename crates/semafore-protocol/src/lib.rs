@@ -38,6 +38,12 @@ pub const FEATURE_AUDIO_OUTPUT: &str = "audio.output";
 /// Opus packets instead of PCM.
 pub const FEATURE_AUDIO_OPUS: &str = "audio.opus";
 
+/// Optional feature: the client streams camera stills (JPEG, PNG or WebP) on binary frames
+/// after a `track.open` with an image codec (see [`binary::ImageFrame`]). Each accepted still
+/// is recorded as `obs.<track_id>`; the runtime keeps its bytes for agent code and for vision
+/// models. Image frames may be up to `max_image_bytes`, larger than control frames.
+pub const FEATURE_VIDEO_INPUT: &str = "video.input";
+
 /// Sample rates an Opus track may declare.
 pub const OPUS_SAMPLE_RATES: [u32; 5] = [8_000, 12_000, 16_000, 24_000, 48_000];
 
@@ -111,13 +117,78 @@ pub enum ClientMessage {
 
 /// Opens an input media track. Its frames then arrive as binary frames tagged `binary_id`
 /// (see [`binary`]), with a sequence number starting at 1.
+///
+/// An audio codec opens an audio track (`audio.input`) and needs `sample_rate` and `channels`.
+/// An image codec opens a camera track (`video.input`); `sample_rate` and `channels` are then
+/// omitted or zero.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TrackOpen {
     pub track_id: String,
     pub binary_id: u16,
-    pub codec: AudioCodec,
+    pub codec: TrackCodec,
+    #[serde(default)]
     pub sample_rate: u32,
+    #[serde(default)]
     pub channels: u16,
+}
+
+/// Codec of an input track: audio or still images.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TrackCodec {
+    Audio(AudioCodec),
+    Image(ImageCodec),
+}
+
+impl From<AudioCodec> for TrackCodec {
+    fn from(codec: AudioCodec) -> Self {
+        Self::Audio(codec)
+    }
+}
+
+impl From<ImageCodec> for TrackCodec {
+    fn from(codec: ImageCodec) -> Self {
+        Self::Image(codec)
+    }
+}
+
+/// Still image formats a camera track may carry, one complete image per binary frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageCodec {
+    Jpeg,
+    Png,
+    Webp,
+}
+
+impl ImageCodec {
+    /// IANA media type, as used in data URLs.
+    pub fn media_type(self) -> &'static str {
+        match self {
+            Self::Jpeg => "image/jpeg",
+            Self::Png => "image/png",
+            Self::Webp => "image/webp",
+        }
+    }
+
+    /// Wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpeg",
+            Self::Png => "png",
+            Self::Webp => "webp",
+        }
+    }
+
+    /// Whether `bytes` start with this format's signature. The runtime does not decode images;
+    /// this only refuses frames that are plainly something else.
+    pub fn matches(self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Jpeg => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+            Self::Png => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            Self::Webp => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -295,10 +366,25 @@ pub struct Limits {
     /// Input audio tracks open at once (with `audio.input`).
     #[serde(default = "default_audio_tracks")]
     pub max_audio_tracks: u32,
+    /// Camera tracks open at once (with `video.input`).
+    #[serde(default = "default_image_tracks")]
+    pub max_image_tracks: u32,
+    /// Largest image frame, header included (with `video.input`). Control frames keep
+    /// `max_control_frame_bytes`.
+    #[serde(default = "default_image_bytes")]
+    pub max_image_bytes: u32,
 }
 
 fn default_audio_tracks() -> u32 {
     1
+}
+
+fn default_image_tracks() -> u32 {
+    1
+}
+
+fn default_image_bytes() -> u32 {
+    256 * 1024
 }
 
 impl Default for Limits {
@@ -312,6 +398,8 @@ impl Default for Limits {
             visual_max_age_ms: 2_000,
             max_background_tasks: 1,
             max_audio_tracks: default_audio_tracks(),
+            max_image_tracks: default_image_tracks(),
+            max_image_bytes: default_image_bytes(),
         }
     }
 }

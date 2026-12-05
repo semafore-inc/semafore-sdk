@@ -19,6 +19,7 @@ pub struct OpenAiCompatible {
     model: String,
     base_url: String,
     api_key: Option<String>,
+    vision: bool,
     client: reqwest::Client,
 }
 
@@ -29,6 +30,7 @@ impl std::fmt::Debug for OpenAiCompatible {
             .field("model", &self.model)
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "<set>"))
+            .field("vision", &self.vision)
             .finish()
     }
 }
@@ -48,8 +50,17 @@ impl OpenAiCompatible {
             model: model.into(),
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key: api_key.filter(|k| !k.is_empty()),
+            vision: false,
             client,
         })
+    }
+
+    /// Declares that the model accepts images. User messages with images are then sent as
+    /// content parts (`text` and `image_url` with a `data:` URL).
+    #[must_use]
+    pub fn with_vision(mut self, vision: bool) -> Self {
+        self.vision = vision;
+        self
     }
 
     /// Reads the key from the named environment variable, if it is set.
@@ -62,7 +73,12 @@ impl OpenAiCompatible {
     }
 
     pub fn request_body(&self, request: &ChatRequest) -> Value {
-        let messages: Vec<Value> = request.messages.iter().map(message_json).collect();
+        let vision = self.vision;
+        let messages: Vec<Value> = request
+            .messages
+            .iter()
+            .map(|m| message_json(m, vision))
+            .collect();
         let mut body = json!({"model": self.model, "messages": messages, "stream": true});
         if !request.tools.is_empty() {
             body["tools"] = request
@@ -81,14 +97,25 @@ impl OpenAiCompatible {
     }
 }
 
-fn message_json(m: &ChatMessage) -> Value {
+fn message_json(m: &ChatMessage, vision: bool) -> Value {
     let role = match m.role {
         Role::System => "system",
         Role::User => "user",
         Role::Assistant => "assistant",
         Role::Tool => "tool",
     };
-    let mut v = json!({"role": role, "content": m.content});
+    let content = if vision && m.role == Role::User && !m.images.is_empty() {
+        let mut parts = vec![json!({"type": "text", "text": m.content})];
+        parts.extend(
+            m.images
+                .iter()
+                .map(|i| json!({"type": "image_url", "image_url": {"url": i.data_url()}})),
+        );
+        Value::Array(parts)
+    } else {
+        json!(m.content)
+    };
+    let mut v = json!({"role": role, "content": content});
     if !m.tool_calls.is_empty() {
         v["tool_calls"] = m
             .tool_calls
@@ -194,6 +221,7 @@ impl ChatModel for OpenAiCompatible {
             streaming: true,
             tool_calls: true,
             cancel: true,
+            vision: self.vision,
         }
     }
 

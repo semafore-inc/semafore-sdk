@@ -5,12 +5,17 @@
 //! `s16le`, base64 in JSON events. Replies are matched to runtime tags in the order they were
 //! requested (the runtime asks for one reply at a time), and to provider response IDs from
 //! `response.created` on.
+//!
+//! Camera frames are images on user messages here (`input_image`), not a stream: the newest
+//! frame that arrived since the last reply is added as its own user item just before the next
+//! `response.create`, so the model sees one current view per reply and its context grows by at
+//! most one image per turn.
 
 use crate::realtime::{
     RealtimeCapabilities, RealtimeCommand, RealtimeConnection, RealtimeEvent, RealtimeFormat,
     RealtimeModel, RealtimeSetup,
 };
-use crate::{BoxFuture, ModelError, ToolCall};
+use crate::{BoxFuture, ImageInput, ModelError, ToolCall};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures_util::{SinkExt, StreamExt};
@@ -35,6 +40,8 @@ pub struct OpenAiRealtime {
     api_key: Option<String>,
     /// Model that transcribes user audio; `None` turns transcripts off.
     pub transcribe_model: Option<String>,
+    /// Shows camera frames as `input_image` (`gpt-realtime` and later). Off by default.
+    pub vision: bool,
     pub connect_timeout: Duration,
 }
 
@@ -56,8 +63,16 @@ impl OpenAiRealtime {
             url: url.into(),
             api_key,
             transcribe_model: Some("gpt-4o-mini-transcribe".into()),
+            vision: false,
             connect_timeout: Duration::from_secs(10),
         }
+    }
+
+    /// Declares image input, so the runtime sends camera frames.
+    #[must_use]
+    pub fn with_vision(mut self, vision: bool) -> Self {
+        self.vision = vision;
+        self
     }
 
     fn session_config(&self, setup: &RealtimeSetup) -> Value {
@@ -116,6 +131,7 @@ impl RealtimeModel for OpenAiRealtime {
             tool_calls: true,
             truncate: true,
             input_transcript: self.transcribe_model.is_some(),
+            video_input: self.vision,
         }
     }
 
@@ -239,6 +255,8 @@ struct State {
     replies: HashMap<u64, Reply>,
     cancelled: HashSet<u64>,
     next_event: u64,
+    /// The newest camera frame not yet shown to the model.
+    image: Option<ImageInput>,
 }
 
 impl State {
@@ -281,13 +299,29 @@ impl State {
                     "content": [{"type": "input_text", "text": text}],
                 },
             })],
+            RealtimeCommand::Image(image) => {
+                self.image = Some(image);
+                Vec::new()
+            }
             RealtimeCommand::Respond { tag } => {
                 if self.cancelled.contains(&tag) {
                     return Vec::new();
                 }
+                let mut out = Vec::new();
+                if let Some(image) = self.image.take() {
+                    out.push(json!({
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_image", "image_url": image.data_url()}],
+                        },
+                    }));
+                }
                 let id = self.event_id();
                 self.pending.push_back((tag, id.clone()));
-                vec![json!({"type": "response.create", "event_id": id})]
+                out.push(json!({"type": "response.create", "event_id": id}));
+                out
             }
             RealtimeCommand::Cancel { tag } => {
                 self.cancelled.insert(tag);
@@ -520,6 +554,40 @@ mod tests {
 
     fn created(state: &mut State, id: &str) {
         state.event(&json!({"type": "response.created", "response": {"id": id}}));
+    }
+
+    #[test]
+    fn the_newest_frame_is_one_image_item_before_the_next_reply() {
+        let mut s = State::default();
+        let frame = |b: u8| crate::ImageInput {
+            media_type: "image/jpeg".into(),
+            data: vec![0xFF, 0xD8, b].into(),
+        };
+        assert!(s.command(RealtimeCommand::Image(frame(1))).is_empty());
+        assert!(s.command(RealtimeCommand::Image(frame(2))).is_empty());
+        let out = s.command(RealtimeCommand::Respond { tag: 1 });
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["type"], "conversation.item.create");
+        assert_eq!(
+            out[0]["item"]["content"],
+            json!([{"type": "input_image", "image_url": "data:image/jpeg;base64,/9gC"}])
+        );
+        assert_eq!(out[1]["type"], "response.create");
+        // No newer frame: the next reply shows nothing again.
+        let out = s.command(RealtimeCommand::Respond { tag: 2 });
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["type"], "response.create");
+        assert!(
+            !OpenAiRealtime::new("m", "u", None)
+                .capabilities()
+                .video_input
+        );
+        assert!(
+            OpenAiRealtime::new("m", "u", None)
+                .with_vision(true)
+                .capabilities()
+                .video_input
+        );
     }
 
     #[test]

@@ -232,3 +232,39 @@ async fn fake_model_honours_cancel_between_steps() {
     let (events, _) = collect(&model, user("a b c d e f"), cancel).await;
     assert_eq!(events.len(), 2);
 }
+
+#[test]
+fn vision_requests_carry_images_as_content_parts() {
+    use semafore_models::{ChatMessage, ChatRequest, ImageInput, OpenAiCompatible, Role};
+    let mut user = ChatMessage::new(Role::User, "what is this");
+    user.images.push(ImageInput {
+        media_type: "image/jpeg".into(),
+        data: std::sync::Arc::from(vec![0xFF, 0xD8, 0xFF]),
+    });
+    let request = ChatRequest {
+        messages: vec![ChatMessage::new(Role::System, "sys"), user],
+        ..ChatRequest::default()
+    };
+
+    let vision = OpenAiCompatible::new("m", "http://x", None)
+        .unwrap()
+        .with_vision(true);
+    assert!(semafore_models::ChatModel::capabilities(&vision).vision);
+    let body = vision.request_body(&request);
+    assert_eq!(body["messages"][0]["content"], "sys");
+    let parts = body["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(
+        parts[0],
+        serde_json::json!({"type": "text", "text": "what is this"})
+    );
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(parts[1]["image_url"]["url"], "data:image/jpeg;base64,/9j/");
+
+    // Without vision the images are not sent and content stays a string.
+    let plain = OpenAiCompatible::new("m", "http://x", None).unwrap();
+    assert!(!semafore_models::ChatModel::capabilities(&plain).vision);
+    assert_eq!(
+        plain.request_body(&request)["messages"][1]["content"],
+        "what is this"
+    );
+}

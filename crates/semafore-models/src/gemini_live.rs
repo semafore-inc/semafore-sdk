@@ -12,6 +12,9 @@
 //! (`START_OF_ACTIVITY_INTERRUPTS`); the next utterance continues that activity. The model's
 //! own record of an interrupted reply is not cut to what was heard (`truncate: false`).
 //!
+//! Camera frames stream as `realtimeInput.video` as soon as the runtime accepts them (about one
+//! per second, the rate Gemini samples video at), between and during utterances.
+//!
 //! Instruction changes are sent as a user turn with `turnComplete: false`, which the API
 //! documents for adding context without starting a reply.
 
@@ -135,6 +138,7 @@ impl RealtimeModel for GeminiLive {
             tool_calls: true,
             truncate: false,
             input_transcript: self.transcripts,
+            video_input: true,
         }
     }
 
@@ -276,6 +280,10 @@ impl State {
                 self.text.push(text);
                 Vec::new()
             }
+            RealtimeCommand::Image(image) => vec![json!({"realtimeInput": {"video": {
+                "data": B64.encode(&*image.data),
+                "mimeType": image.media_type,
+            }}})],
             RealtimeCommand::Respond { tag } => self.respond(tag),
             RealtimeCommand::Cancel { tag } => {
                 self.cancelled.insert(tag);
@@ -507,6 +515,22 @@ mod tests {
     fn audio_part(samples: &[i16]) -> Value {
         let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
         json!({"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": B64.encode(bytes)}})
+    }
+
+    #[test]
+    fn camera_frames_stream_as_realtime_video_at_once() {
+        let mut s = State::default();
+        let image = crate::ImageInput {
+            media_type: "image/jpeg".into(),
+            data: vec![0xFF, 0xD8, 0xFF, 0xD9].into(),
+        };
+        let out = s.command(RealtimeCommand::Image(image));
+        assert_eq!(
+            out,
+            vec![
+                json!({"realtimeInput": {"video": {"data": "/9j/2Q==", "mimeType": "image/jpeg"}}})
+            ]
+        );
     }
 
     #[test]

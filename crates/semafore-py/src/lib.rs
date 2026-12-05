@@ -48,17 +48,19 @@ impl PyModel {
     /// An OpenAI-compatible endpoint (OpenAI, vLLM, vLLM on Semafore). The key is read from
     /// the named environment variable inside Rust and never enters Python.
     #[staticmethod]
-    #[pyo3(signature = (model, base_url, api_key_env=None))]
+    #[pyo3(signature = (model, base_url, api_key_env=None, vision=false))]
     fn openai_compatible(
         model: String,
         base_url: String,
         api_key_env: Option<String>,
+        vision: bool,
     ) -> PyResult<Self> {
         let inner = match api_key_env {
             Some(env) => OpenAiCompatible::from_env(model, base_url, &env),
             None => OpenAiCompatible::new(model, base_url, None),
         }
-        .map_err(value_err)?;
+        .map_err(value_err)?
+        .with_vision(vision);
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -67,14 +69,14 @@ impl PyModel {
     /// A scripted model. `scripts_json` is a list of scripts, each a list of steps
     /// (`{"kind": "text"|"tool_call"|"echo", ...}`); with none it echoes the user.
     #[staticmethod]
-    #[pyo3(signature = (scripts_json=None))]
-    fn fake(scripts_json: Option<String>) -> PyResult<Self> {
+    #[pyo3(signature = (scripts_json=None, vision=false))]
+    fn fake(scripts_json: Option<String>, vision: bool) -> PyResult<Self> {
         let scripts: Vec<Vec<FakeStep>> = match scripts_json {
             Some(s) => serde_json::from_str(&s).map_err(value_err)?,
             None => Vec::new(),
         };
         Ok(Self {
-            inner: Arc::new(FakeModel::new(scripts)),
+            inner: Arc::new(FakeModel::new(scripts).with_vision(vision)),
         })
     }
 
@@ -168,6 +170,18 @@ impl PySession {
     fn snapshot(&self) -> String {
         serde_json::to_string(&self.inner.snapshot()).unwrap_or_else(|_| "{}".into())
     }
+
+    /// The camera still recorded as `obs.<track_id>`, while kept:
+    /// `(seq, captured_at_ms, codec, bytes)`, or `None`.
+    fn image<'py>(
+        &self,
+        py: Python<'py>,
+        track_id: &str,
+    ) -> Option<(u64, u64, &'static str, Bound<'py, pyo3::types::PyBytes>)> {
+        let image = self.inner.image(track_id)?;
+        let data = pyo3::types::PyBytes::new(py, &image.data);
+        Some((image.seq, image.captured_at_ms, image.codec.as_str(), data))
+    }
 }
 
 /// A speech (text-to-speech) model implemented in Rust.
@@ -238,15 +252,17 @@ pub struct PyRealtime {
 #[pymethods]
 impl PyRealtime {
     /// OpenAI Realtime over WebSocket. The key is read from the named environment variable
-    /// inside Rust; `transcribe_model=None` turns user transcripts off.
+    /// inside Rust; `transcribe_model=None` turns user transcripts off; `vision` shows camera
+    /// frames as images.
     #[staticmethod]
-    #[pyo3(signature = (model, url, api_key_env=None, voice=None, transcribe_model=None))]
+    #[pyo3(signature = (model, url, api_key_env=None, voice=None, transcribe_model=None, vision=false))]
     fn openai(
         model: String,
         url: String,
         api_key_env: Option<String>,
         voice: Option<String>,
         transcribe_model: Option<String>,
+        vision: bool,
     ) -> PyResult<Self> {
         if !(url.starts_with("wss://") || url.starts_with("ws://")) {
             return Err(value_err("url must start with wss:// or ws://"));
@@ -254,6 +270,7 @@ impl PyRealtime {
         let key = api_key_env.and_then(|env| std::env::var(env).ok());
         let mut inner = OpenAiRealtime::new(model, url, key);
         inner.transcribe_model = transcribe_model;
+        inner.vision = vision;
         Ok(Self {
             inner: Arc::new(inner),
             voice,
@@ -548,6 +565,29 @@ fn encode_audio_frame<'py>(
     Ok(pyo3::types::PyBytes::new(py, &frame))
 }
 
+/// Builds a camera still frame (`video.input`): the 16-byte header + one encoded image.
+#[pyfunction]
+fn encode_image_frame<'py>(
+    py: Python<'py>,
+    binary_id: u16,
+    seq: u32,
+    captured_at_ms: u64,
+    payload: &[u8],
+) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+    if seq == 0 {
+        return Err(value_err("sequence numbers start at 1"));
+    }
+    let frame = semafore_core::protocol::binary::encode_image(
+        &semafore_core::protocol::binary::ImageFrame {
+            binary_id,
+            seq,
+            captured_at_ms,
+            payload,
+        },
+    );
+    Ok(pyo3::types::PyBytes::new(py, &frame))
+}
+
 /// Parses an output audio frame (`audio.output`). Returns
 /// `(binary_id, seq, generation, chunk_seq, last_in_chunk, payload)`; the payload is `s16le`
 /// PCM or one Opus packet, as the session negotiated.
@@ -598,6 +638,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<client::PyClient>()?;
     m.add_function(wrap_pyfunction!(run_transcript, m)?)?;
     m.add_function(wrap_pyfunction!(encode_audio_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_image_frame, m)?)?;
     m.add_function(wrap_pyfunction!(decode_output_audio, m)?)?;
     m.add_class::<sim::PySimClock>()?;
     m.add_function(wrap_pyfunction!(sim::simulate, m)?)?;

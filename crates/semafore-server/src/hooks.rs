@@ -1,5 +1,6 @@
 //! The seam between the session driver and agent code (Rust or a language binding).
 
+use crate::images::{Image, ImageStore};
 use semafore_core::context::{Dep, Key, Version};
 use semafore_core::reducer::{Event, TaskOutcome, TaskSpec};
 use semafore_core::task::TaskId;
@@ -111,6 +112,7 @@ pub struct SessionHandle {
     session_id: Arc<str>,
     events: mpsc::Sender<Event>,
     context: Arc<RwLock<BTreeMap<Key, Value>>>,
+    images: Arc<RwLock<ImageStore>>,
 }
 
 impl SessionHandle {
@@ -118,11 +120,13 @@ impl SessionHandle {
         session_id: &str,
         events: mpsc::Sender<Event>,
         context: Arc<RwLock<BTreeMap<Key, Value>>>,
+        images: Arc<RwLock<ImageStore>>,
     ) -> Self {
         Self {
             session_id: session_id.into(),
             events,
             context,
+            images,
         }
     }
 
@@ -151,6 +155,25 @@ impl SessionHandle {
     /// Every committed key and value.
     pub fn snapshot(&self) -> BTreeMap<Key, Value> {
         self.read().clone()
+    }
+
+    /// The camera still recorded as `obs.<track_id>` (`video.input`), while it is still kept.
+    /// `None` when the track has no accepted still or it was evicted by newer ones.
+    pub fn image(&self, track_id: &str) -> Option<Image> {
+        let seq = self
+            .get(&format!("obs.{track_id}"))?
+            .get("track_seq")?
+            .as_u64()?;
+        self.image_at(track_id, seq)
+    }
+
+    /// A specific still of a camera track, while it is still kept.
+    pub fn image_at(&self, track_id: &str, seq: u64) -> Option<Image> {
+        self.images
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(track_id, seq)
+            .cloned()
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<Key, Value>> {

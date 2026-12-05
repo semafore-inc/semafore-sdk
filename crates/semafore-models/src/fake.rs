@@ -4,8 +4,8 @@ use crate::{
     BoxFuture, Capabilities, ChatModel, ChatRequest, ModelError, ModelEvent, Role, ToolCall,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -30,6 +30,9 @@ pub enum FakeStep {
         #[serde(default)]
         delay_ms: u64,
     },
+    /// Describe the images on the last user message: `2 images: image/jpeg 48000 bytes, ...`,
+    /// or `no images`. Lets tests see what a vision model was shown.
+    Images,
 }
 
 /// Plays one script per call, in order; the last script repeats. With no scripts it echoes.
@@ -41,6 +44,8 @@ pub struct FakeModel {
     name: String,
     scripts: Arc<Vec<Vec<FakeStep>>>,
     calls: Arc<AtomicUsize>,
+    vision: bool,
+    requests: Arc<Mutex<Vec<ChatRequest>>>,
 }
 
 impl FakeModel {
@@ -49,7 +54,24 @@ impl FakeModel {
             name: "fake".into(),
             scripts: Arc::new(scripts),
             calls: Arc::new(AtomicUsize::new(0)),
+            vision: false,
+            requests: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Declares vision, so the runtime attaches camera stills to its requests.
+    #[must_use]
+    pub fn with_vision(mut self, vision: bool) -> Self {
+        self.vision = vision;
+        self
+    }
+
+    /// Every request received so far, in order (shared between clones).
+    pub fn requests(&self) -> Vec<ChatRequest> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Echoes the user word by word.
@@ -72,6 +94,7 @@ impl ChatModel for FakeModel {
             streaming: true,
             tool_calls: true,
             cancel: true,
+            vision: self.vision,
         }
     }
 
@@ -82,6 +105,10 @@ impl ChatModel for FakeModel {
         cancel: CancellationToken,
     ) -> BoxFuture<Result<(), ModelError>> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request.clone());
         let script = if self.scripts.is_empty() {
             vec![FakeStep::Echo { delay_ms: 0 }]
         } else {
@@ -94,6 +121,18 @@ impl ChatModel for FakeModel {
                 .rev()
                 .find(|m| m.role == Role::User)
                 .map(|m| m.content.clone())
+                .unwrap_or_default();
+            let images = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::User)
+                .map(|m| {
+                    m.images
+                        .iter()
+                        .map(|i| format!("{} {} bytes", i.media_type, i.data.len()))
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default();
             let last_tool = request
                 .messages
@@ -121,6 +160,14 @@ impl ChatModel for FakeModel {
                                 arguments: arguments.to_string(),
                             }),
                         )]
+                    }
+                    FakeStep::Images => {
+                        let text = match images.len() {
+                            0 => "no images".to_owned(),
+                            1 => format!("1 image: {}", images[0]),
+                            n => format!("{n} images: {}", images.join(", ")),
+                        };
+                        vec![(0, ModelEvent::Text(text))]
                     }
                     FakeStep::Echo { delay_ms } => last_user
                         .split_inclusive(' ')

@@ -10,7 +10,7 @@ from typing import Any
 
 from . import _native
 
-__all__ = ["AgentConnection", "AudioTrack", "RuntimeRefused", "connect_agent"]
+__all__ = ["AgentConnection", "AudioTrack", "CameraTrack", "RuntimeRefused", "connect_agent"]
 
 
 class RuntimeRefused(RuntimeError):
@@ -49,6 +49,37 @@ class AudioTrack:
         return self._conn._command("track.close", {"track_id": self.track_id})
 
 
+class CameraTrack:
+    """An open camera track (``video.input``). Send one encoded still per call."""
+
+    def __init__(self, conn: AgentConnection, track_id: str, binary_id: int, codec: str) -> None:
+        """Use :meth:`AgentConnection.open_camera`."""
+        self._conn = conn
+        self.track_id = track_id
+        self.binary_id = binary_id
+        self.codec = codec
+        self._seq = 0
+
+    def send_image(self, image: bytes, *, captured_at_ms: int | None = None) -> None:
+        """Sends one still in the track's codec.
+
+        The runtime accepts about ``limits["visual_samples_per_second"]`` stills per second
+        and drops the rest (reported as an ``overload`` gap), so sample at that rate. A still
+        must fit ``limits["max_image_bytes"]`` with its 16-byte header.
+        """
+        limit = self._conn.limits.get("max_image_bytes")
+        if limit is not None and len(image) + 16 > limit:
+            raise ValueError(f"image of {len(image)} bytes exceeds max_image_bytes {limit}")
+        self._seq += 1
+        at = self._conn._elapsed_ms() if captured_at_ms is None else captured_at_ms
+        frame = _native.encode_image_frame(self.binary_id, self._seq, at, image)
+        self._conn._client.send_bytes(frame)
+
+    def close(self) -> str:
+        """Closes the track; its stills are forgotten. Returns the command ID."""
+        return self._conn._command("track.close", {"track_id": self.track_id})
+
+
 class AgentConnection:
     """One attached session. Use :func:`connect_agent` to open it."""
 
@@ -69,6 +100,7 @@ class AgentConnection:
         self._track_seq: dict[str, int] = {}
         self._commands = itertools.count(1)
         self._audio: list[AudioTrack] = []
+        self._binary_ids = itertools.count(1)
         self._started = time.monotonic()
 
     # ---- sending -------------------------------------------------------------------------
@@ -86,10 +118,13 @@ class AgentConnection:
             frame["command_id"] = command_id
         self._client.send(json.dumps(frame))
 
+    def _elapsed_ms(self) -> int:
+        return int((time.monotonic() - self._started) * 1000)
+
     def _observe(self, track: str, data: dict[str, Any]) -> None:
         seq = self._track_seq.get(track, 0) + 1
         self._track_seq[track] = seq
-        captured_at = int((time.monotonic() - self._started) * 1000)
+        captured_at = self._elapsed_ms()
         self._frame(
             "observation.submit",
             {"track_id": track, "track_seq": seq, "captured_at": captured_at, "data": data},
@@ -123,7 +158,7 @@ class AgentConnection:
         The runtime acknowledges with ``command.ack``; a refusal arrives as
         ``runtime.error invalid_track``.
         """
-        binary_id = len(self._audio) + 1
+        binary_id = next(self._binary_ids)
         self._command(
             "track.open",
             {
@@ -137,6 +172,18 @@ class AgentConnection:
         track = AudioTrack(self, track_id, binary_id, sample_rate, channels)
         self._audio.append(track)
         return track
+
+    def open_camera(self, track_id: str = "camera", *, codec: str = "jpeg") -> CameraTrack:
+        """Opens a camera track (needs ``video.input``). Then send stills with ``send_image``.
+
+        ``codec`` is ``jpeg``, ``png`` or ``webp``. The runtime acknowledges with
+        ``command.ack``; a refusal arrives as ``runtime.error invalid_track``.
+        """
+        if codec not in ("jpeg", "png", "webp"):
+            raise ValueError(f"codec must be jpeg, png or webp, not {codec!r}")
+        binary_id = next(self._binary_ids)
+        self._command("track.open", {"track_id": track_id, "binary_id": binary_id, "codec": codec})
+        return CameraTrack(self, track_id, binary_id, codec)
 
     def cancel_task(self, task_id: str) -> str:
         """Asks the runtime to cancel a task. Returns the command ID."""

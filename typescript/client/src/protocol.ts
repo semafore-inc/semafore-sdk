@@ -13,9 +13,13 @@ export const Feature = {
   audioInput: "audio.input",
   audioOutput: "audio.output",
   audioOpus: "audio.opus",
+  videoInput: "video.input",
 } as const;
 
 export type AudioCodec = "pcm_s16le" | "opus";
+
+/** Still formats a camera track (`video.input`) carries, one whole image per frame. */
+export type ImageCodec = "jpeg" | "png" | "webp";
 
 export interface AudioOutputFormat {
   binary_id: number;
@@ -119,6 +123,9 @@ const KIND_AUDIO = 1;
 const KIND_OUTPUT_AUDIO = 2;
 const HEADER_LEN = 8;
 const OUTPUT_HEADER_LEN = 24;
+const KIND_IMAGE = 3;
+/** Header length of a camera still frame. */
+export const IMAGE_HEADER_LEN = 16;
 const FLAG_LAST_IN_CHUNK = 1;
 
 /** Builds an input audio frame: kind 1, reserved 0, `binary_id`, track sequence (from 1). */
@@ -135,6 +142,35 @@ export function encodeAudioFrame(binaryId: number, seq: number, payload: Uint8Ar
   view.setUint16(2, binaryId);
   view.setUint32(4, seq);
   out.set(payload, HEADER_LEN);
+  return out;
+}
+
+/**
+ * Builds a camera still frame (kind 3): a 16-byte big-endian header (kind, reserved,
+ * `binary_id`, seq from 1, capture time in milliseconds as u64) and one encoded image.
+ */
+export function encodeImageFrame(
+  binaryId: number,
+  seq: number,
+  capturedAtMs: number,
+  payload: Uint8Array,
+): Uint8Array {
+  if (!Number.isInteger(binaryId) || binaryId < 1 || binaryId > 0xffff) {
+    throw new ProtocolError("binary_id must be 1..65535");
+  }
+  if (!Number.isInteger(seq) || seq < 1 || seq > 0xffffffff) {
+    throw new ProtocolError("sequence numbers start at 1 and fit 32 bits");
+  }
+  if (!Number.isSafeInteger(capturedAtMs) || capturedAtMs < 0) {
+    throw new ProtocolError("capture time must be a non-negative integer of milliseconds");
+  }
+  const out = new Uint8Array(IMAGE_HEADER_LEN + payload.length);
+  const view = new DataView(out.buffer);
+  view.setUint8(0, KIND_IMAGE);
+  view.setUint16(2, binaryId);
+  view.setUint32(4, seq);
+  view.setBigUint64(8, BigInt(capturedAtMs));
+  out.set(payload, IMAGE_HEADER_LEN);
   return out;
 }
 

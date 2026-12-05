@@ -5,8 +5,11 @@ import {
   type AudioOutputFormat,
   decodeOutputAudio,
   encodeAudioFrame,
+  encodeImageFrame,
   Feature,
   floatToPcm16,
+  IMAGE_HEADER_LEN,
+  type ImageCodec,
   type OutputAudio,
   PROTOCOL_VERSION,
   ProtocolError,
@@ -95,6 +98,50 @@ export class AudioTrack {
   }
 
   /** Closes the track; an utterance in progress is discarded. Returns the command ID. */
+  close(): string {
+    this.#closed = true;
+    return this.#conn._command("track.close", { track_id: this.trackId });
+  }
+}
+
+/** An open camera track (`video.input`). Send one encoded still per call. */
+export class CameraTrack {
+  readonly trackId: string;
+  readonly binaryId: number;
+  readonly codec: ImageCodec;
+  #conn: AgentConnection;
+  #seq = 0;
+  #closed = false;
+
+  constructor(conn: AgentConnection, trackId: string, binaryId: number, codec: ImageCodec) {
+    this.#conn = conn;
+    this.trackId = trackId;
+    this.binaryId = binaryId;
+    this.codec = codec;
+  }
+
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  /**
+   * Sends one still in the track's codec. The runtime accepts about
+   * `limits.visual_samples_per_second` stills a second and drops the rest as an `overload`
+   * gap, so sample at that rate. A still must fit `limits.max_image_bytes` with its header.
+   */
+  sendImage(image: Uint8Array, capturedAtMs = this.#conn._elapsedMs()): void {
+    if (this.#closed) {
+      throw new ProtocolError(`track ${this.trackId} is closed`);
+    }
+    const limit = this.#conn.limits["max_image_bytes"];
+    if (limit !== undefined && image.length + IMAGE_HEADER_LEN > limit) {
+      throw new ProtocolError(`image of ${image.length} bytes exceeds max_image_bytes ${limit}`);
+    }
+    this.#seq += 1;
+    this.#conn._sendBinary(encodeImageFrame(this.binaryId, this.#seq, capturedAtMs, image));
+  }
+
+  /** Closes the track; the runtime forgets its stills. Returns the command ID. */
   close(): string {
     this.#closed = true;
     return this.#conn._command("track.close", { track_id: this.trackId });
@@ -206,6 +253,21 @@ export class AgentConnection implements AsyncIterable<Frame> {
       channels: full.channels,
     });
     return new AudioTrack(this, trackId, this.#tracks, full);
+  }
+
+  /** Opens a camera track (needs `video.input`); send stills into it with `sendImage`. */
+  openCamera(trackId = "camera", codec: ImageCodec = "jpeg"): CameraTrack {
+    if (!this.has(Feature.videoInput)) {
+      throw new ProtocolError("the session did not negotiate video.input");
+    }
+    this.#tracks += 1;
+    this._command("track.open", { track_id: trackId, binary_id: this.#tracks, codec });
+    return new CameraTrack(this, trackId, this.#tracks, codec);
+  }
+
+  /** @internal Milliseconds since the session attached, the default capture clock. */
+  _elapsedMs(): number {
+    return Date.now() - this.#started;
   }
 
   close(): void {

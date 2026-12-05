@@ -1,6 +1,6 @@
 //! Reducer inputs ([`Event`]) and outputs ([`Effect`]), and the task request shapes.
 
-use super::{AudioTrack, SpeechSignal};
+use super::{AudioTrack, ImageTrack, SpeechSignal};
 use crate::context::{Dep, Key, Version};
 use crate::task::{Lane, Survives, TaskId};
 use semafore_protocol::{ClientFrame, ErrorCode, GapReason, ServerFrame};
@@ -122,6 +122,15 @@ pub enum Event {
         #[serde(default)]
         payload: Vec<u8>,
     },
+    /// A camera still arrived on an image track (`video.input`). The runtime holds its bytes
+    /// until the reducer answers with [`Effect::KeepImage`] or drops it.
+    Image {
+        track_id: String,
+        seq: u64,
+        captured_at_ms: u64,
+        /// Image size in bytes.
+        bytes: u64,
+    },
     /// Media frames `from_seq..=to_seq` of a track never reached processing.
     MediaGap {
         track_id: String,
@@ -164,6 +173,12 @@ pub enum Effect {
     OpenAudioTrack(AudioTrack),
     /// Stop processing an input audio track.
     CloseAudioTrack { track_id: String },
+    /// Start accepting stills on a camera track.
+    OpenImageTrack(ImageTrack),
+    /// Stop accepting stills on a camera track and forget its kept stills.
+    CloseImageTrack { track_id: String },
+    /// Keep the bytes of the still `seq` of `track_id`: it is now `obs.<track_id>`.
+    KeepImage { track_id: String, seq: u64 },
     /// Deliver a binary media frame to the client, best effort (output audio).
     SendMedia(Vec<u8>),
 }

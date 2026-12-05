@@ -9,7 +9,7 @@
 //! reply carries a `tag` (the runtime's output generation): a provider answers `Respond { tag }`
 //! with events for that tag only, and drops everything of a tag after `Cancel { tag }`.
 
-use crate::{BoxFuture, ModelError, ToolCall, ToolSpec};
+use crate::{BoxFuture, ImageInput, ModelError, ToolCall, ToolSpec};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,6 +31,8 @@ pub struct RealtimeCapabilities {
     pub truncate: bool,
     /// Reports a transcript of user audio.
     pub input_transcript: bool,
+    /// Sees camera frames ([`RealtimeCommand::Image`]).
+    pub video_input: bool,
 }
 
 /// How a connection is set up.
@@ -52,6 +54,11 @@ pub enum RealtimeCommand {
     UserAudio(Vec<i16>),
     /// A typed user message.
     UserText(String),
+    /// A camera frame, sent as each still is accepted (at most `visual_samples_per_second`),
+    /// only to models with [`RealtimeCapabilities::video_input`]. Providers with a video input
+    /// stream forward it at once; providers that take images on messages keep the newest one
+    /// for the next reply.
+    Image(ImageInput),
     /// Reply to the conversation so far. Also continues a reply after its tool results.
     Respond { tag: u64 },
     /// Stop the reply `tag` and drop its remaining events.
@@ -157,6 +164,7 @@ impl FakeRealtime {
                 tool_calls: true,
                 truncate: true,
                 input_transcript: true,
+                video_input: true,
             },
             piece: Duration::from_millis(20),
         }

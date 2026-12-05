@@ -83,7 +83,7 @@ async fn listen(
     let open = TrackOpen {
         track_id: "mic".into(),
         binary_id: 3,
-        codec: AudioCodec::PcmS16le,
+        codec: AudioCodec::PcmS16le.into(),
         sample_rate: 16_000,
         channels: 1,
     };

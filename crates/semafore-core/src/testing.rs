@@ -69,6 +69,9 @@ pub fn effect_kind(e: &Effect) -> &'static str {
         Effect::ContextChanged { .. } => "context_changed",
         Effect::OpenAudioTrack(_) => "open_audio_track",
         Effect::CloseAudioTrack { .. } => "close_audio_track",
+        Effect::OpenImageTrack(_) => "open_image_track",
+        Effect::CloseImageTrack { .. } => "close_image_track",
+        Effect::KeepImage { .. } => "keep_image",
         Effect::SendMedia(_) => "send_media",
     }
 }

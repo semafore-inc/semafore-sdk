@@ -255,7 +255,7 @@ async fn speaking_over_live_output_barges_in() {
     let open = TrackOpen {
         track_id: "mic".into(),
         binary_id: 1,
-        codec: AudioCodec::PcmS16le,
+        codec: AudioCodec::PcmS16le.into(),
         sample_rate: RATE,
         channels: 2,
     };

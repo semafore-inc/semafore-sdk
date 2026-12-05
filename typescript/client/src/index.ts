@@ -19,22 +19,46 @@ export {
   AgentConnection,
   AudioTrack,
   type AudioTrackOptions,
+  CameraTrack,
   type ConnectOptions,
   connectAgent,
   type Frame,
   RuntimeRefused,
   type WebSocketLike,
 } from "./connection.ts";
+export { Camera, type CameraOptions, scaledSize, type StillSource, videoSource } from "./camera.ts";
+export {
+  type LatencySummary,
+  LatencyMeter,
+  METRICS,
+  type Metric,
+  OnsetDetector,
+  percentile,
+} from "./metrics.ts";
 export { Framer, Microphone, type MicrophoneOptions } from "./microphone.ts";
+export {
+  type DecodedAudio,
+  OPUS_RATES,
+  type OpusEncoderOptions,
+  opusSupported,
+  type PacketDecoder,
+  type PacketEncoder,
+  type WebCodecs,
+  WebCodecsOpusDecoder,
+  WebCodecsOpusEncoder,
+} from "./opus.ts";
 export { type AckSink, type AudioSink, type PlayerOptions, ReplyPlayer, webAudioSink } from "./player.ts";
 export {
   type AudioCodec,
   type AudioOutputFormat,
   decodeOutputAudio,
   encodeAudioFrame,
+  encodeImageFrame,
   type Envelope,
   Feature,
   floatToPcm16,
+  IMAGE_HEADER_LEN,
+  type ImageCodec,
   type InputSpeech,
   type OutputAudio,
   type OutputCompleted,

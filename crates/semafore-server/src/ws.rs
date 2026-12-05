@@ -9,6 +9,7 @@
 use crate::audio::MediaPacket;
 use crate::driver::{SessionExit, SessionModels, SessionOptions, start_session_with_models};
 use crate::hooks::AgentHooks;
+use crate::images::ImagePacket;
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
@@ -19,8 +20,9 @@ use futures_util::{SinkExt, StreamExt};
 use semafore_core::protocol::binary;
 use semafore_core::protocol::{
     AudioCodec, AudioOutputFormat, ClientFrame, ErrorCode, FEATURE_AUDIO_INPUT, FEATURE_AUDIO_OPUS,
-    FEATURE_AUDIO_OUTPUT, FEATURE_PLAYBACK_ACK, HelloFrame, HelloMessage, OPUS_SAMPLE_RATES,
-    PROTOCOL_VERSION, RetryScope, RuntimeError, ServerFrame, ServerMessage, Supported, negotiate,
+    FEATURE_AUDIO_OUTPUT, FEATURE_PLAYBACK_ACK, FEATURE_VIDEO_INPUT, HelloFrame, HelloMessage,
+    OPUS_SAMPLE_RATES, PROTOCOL_VERSION, RetryScope, RuntimeError, ServerFrame, ServerMessage,
+    Supported, negotiate,
 };
 use semafore_core::reducer::{Event, SessionConfig};
 use semafore_models::{ChatModel, RealtimeModel, SpeechModel};
@@ -74,6 +76,7 @@ impl Runtime {
                         FEATURE_PLAYBACK_ACK.to_owned(),
                         FEATURE_AUDIO_INPUT.to_owned(),
                         FEATURE_AUDIO_OPUS.to_owned(),
+                        FEATURE_VIDEO_INPUT.to_owned(),
                     ])
                     .collect(),
             },
@@ -177,11 +180,13 @@ async fn upgrade(
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|e| *e >= 1)
         .unwrap_or(1);
-    // Allow somewhat more than the advertised limit so an oversized frame gets a typed error
+    // Allow somewhat more than the advertised limits so an oversized frame gets a typed error
     // instead of a protocol-level close.
-    let limit = rt.options.config.limits.max_control_frame_bytes as usize;
-    ws.max_message_size(limit * 4)
-        .max_frame_size(limit * 4)
+    let limits = &rt.options.config.limits;
+    let largest = (limits.max_control_frame_bytes as usize * 4)
+        .max(limits.max_image_bytes as usize + limits.max_image_bytes as usize / 4);
+    ws.max_message_size(largest)
+        .max_frame_size(largest)
         .on_upgrade(move |socket| run_socket(rt, socket, session_id, epoch))
 }
 
@@ -251,11 +256,10 @@ async fn run_socket(rt: Arc<Runtime>, socket: WebSocket, session_id: String, epo
     opts.config.features = negotiated.features;
     opts.config.revision = rt.revision.clone();
     let limit = opts.config.limits.max_control_frame_bytes as usize;
-    let audio = opts
-        .config
-        .features
-        .iter()
-        .any(|f| f == FEATURE_AUDIO_INPUT);
+    let has = |name: &str| opts.config.features.iter().any(|f| f == name);
+    let audio = has(FEATURE_AUDIO_INPUT);
+    let video = has(FEATURE_VIDEO_INPUT);
+    let image_limit = opts.config.limits.max_image_bytes as usize;
     let models = SessionModels {
         chat: rt.model.clone(),
         speech: rt.speech.clone(),
@@ -279,6 +283,18 @@ async fn run_socket(rt: Arc<Runtime>, socket: WebSocket, session_id: String, epo
                             message: format!("invalid frame: {e}"),
                         },
                     },
+                    Some(Ok(Message::Binary(bytes)))
+                        if video && binary::kind(&bytes) == Some(binary::KIND_IMAGE) =>
+                    {
+                        match image_frame(&bytes, image_limit) {
+                            Ok(packet) => {
+                                // A full queue drops the still; the next one reports the gap.
+                                let _ = session.images.try_send(packet);
+                                continue;
+                            }
+                            Err((code, message)) => Event::Reject { code, message },
+                        }
+                    }
                     Some(Ok(Message::Binary(bytes))) if audio => {
                         match media_frame(&bytes, limit) {
                             Ok(packet) => {
@@ -291,7 +307,7 @@ async fn run_socket(rt: Arc<Runtime>, socket: WebSocket, session_id: String, epo
                     }
                     Some(Ok(Message::Binary(_))) => Event::Reject {
                         code: ErrorCode::InvalidFrame,
-                        message: "binary frames need the audio.input feature".into(),
+                        message: "binary frames need the audio.input or video.input feature".into(),
                     },
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
@@ -335,6 +351,24 @@ fn media_frame(bytes: &[u8], limit: usize) -> Result<MediaPacket, (ErrorCode, St
     Ok(MediaPacket {
         binary_id: frame.binary_id,
         seq: frame.seq,
+        payload: frame.payload.to_vec(),
+    })
+}
+
+/// Parses a camera still within the image size limit.
+fn image_frame(bytes: &[u8], limit: usize) -> Result<ImagePacket, (ErrorCode, String)> {
+    if bytes.len() > limit {
+        return Err((
+            ErrorCode::FrameTooLarge,
+            format!("image frames are limited to {limit} bytes"),
+        ));
+    }
+    let frame = binary::decode_image(bytes)
+        .map_err(|e| (ErrorCode::InvalidTrack, format!("image frame: {e}")))?;
+    Ok(ImagePacket {
+        binary_id: frame.binary_id,
+        seq: frame.seq,
+        captured_at_ms: frame.captured_at_ms,
         payload: frame.payload.to_vec(),
     })
 }

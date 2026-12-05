@@ -460,6 +460,7 @@ impl ChatModel for Recorder {
             streaming: true,
             tool_calls: false,
             cancel: true,
+            vision: false,
         }
     }
     fn stream(

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Semafore voice + vision demo</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { max-width: 980px; margin: 24px auto; padding: 0 16px; line-height: 1.45; }
+  h1 { font-size: 1.3rem; margin: 0 0 4px; }
+  .muted { opacity: .7; font-size: .9rem; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 12px 0; }
+  button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid #8886; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  input[type=text] { font: inherit; padding: 6px 8px; flex: 1; min-width: 240px; border-radius: 6px; border: 1px solid #8886; }
+  .grid { display: grid; grid-template-columns: 320px 1fr; gap: 16px; }
+  video { width: 320px; aspect-ratio: 4 / 3; background: #0003; border-radius: 8px; object-fit: cover; }
+  #log { height: 300px; overflow-y: auto; border: 1px solid #8884; border-radius: 8px; padding: 8px; font-size: .9rem; }
+  #log .agent { margin: 4px 0; }
+  #log .event { opacity: .65; font-size: .82rem; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: .9rem; }
+  th, td { text-align: right; padding: 4px 8px; border-bottom: 1px solid #8883; }
+  th:first-child, td:first-child { text-align: left; }
+  #state { font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>Semafore voice + vision demo</h1>
+<p class="muted">Talk, show the camera, interrupt. Latencies are measured on this page's clock, so they include the network.</p>
+
+<div class="row">
+  <button id="connect">Connect</button>
+  <button id="mic" disabled>Microphone on</button>
+  <button id="camera" disabled>Camera on</button>
+  <button id="interrupt" disabled>Interrupt</button>
+  <span>State: <span id="state">disconnected</span></span>
+</div>
+<div class="row">
+  <input id="text" type="text" placeholder="Type a turn, for example: what do you see?" disabled>
+  <button id="send" disabled>Send</button>
+</div>
+
+<div class="grid">
+  <div>
+    <video id="preview" muted playsinline></video>
+    <p class="muted" id="stills">Camera off.</p>
+    <p class="muted" id="features"></p>
+  </div>
+  <div id="log" aria-live="polite"></div>
+</div>
+
+<h2 style="font-size:1.05rem">Latency (ms)</h2>
+<table>
+  <thead><tr><th>Metric</th><th>Count</th><th>p50</th><th>p95</th><th>Max</th><th>Target (p95)</th></tr></thead>
+  <tbody id="metrics"></tbody>
+</table>
+<div class="row">
+  <button id="download" disabled>Download results (JSON)</button>
+  <span class="muted">User-perceived spoken response = 600 ms end-of-turn silence + speech end to first audio.</span>
+</div>
+
+<script type="module" src="./demo.js"></script>
+</body>
+</html>

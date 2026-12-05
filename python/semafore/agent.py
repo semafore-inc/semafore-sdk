@@ -15,7 +15,7 @@ from ._schema import parameters_schema
 from .models import Model, Realtime, Speech
 from .vad import Vad
 
-__all__ = ["Agent", "Change", "Context", "Models", "TaskContext", "Utterance"]
+__all__ = ["Agent", "Change", "Context", "Image", "Models", "TaskContext", "Utterance"]
 
 Lane = Literal["control", "responsive", "perception", "background"]
 Survives = Literal["turn", "interrupt", "detach"]
@@ -45,6 +45,26 @@ class Utterance:
 
 
 @dataclass(frozen=True)
+class Image:
+    """A camera still from a ``video.input`` track, as returned by :meth:`Context.image`.
+
+    ``data`` is the encoded image exactly as the client sent it (``codec`` is ``jpeg``,
+    ``png`` or ``webp``). ``captured_at_ms`` is on the client's clock for that track.
+    """
+
+    track_id: str
+    seq: int
+    captured_at_ms: int
+    codec: str
+    data: bytes
+
+    @property
+    def media_type(self) -> str:
+        """IANA media type, such as ``image/jpeg``."""
+        return f"image/{self.codec}"
+
+
+@dataclass(frozen=True)
 class Change:
     """A committed context change."""
 
@@ -55,11 +75,20 @@ class Change:
 
     @property
     def observation(self) -> Any:
-        """For ``obs.*`` keys, the observation payload: text, or the JSON value."""
+        """For ``obs.*`` keys, the observation payload.
+
+        That is text, the JSON value, or for a camera still its description
+        (``{"kind": "image", "codec", "bytes"}``; read the image with :meth:`Context.image`).
+        """
         data = self.value.get("data") if isinstance(self.value, dict) else None
         if not isinstance(data, dict):
             return None
-        return data.get("text") if data.get("kind") == "text" else data.get("value")
+        kind = data.get("kind")
+        if kind == "text":
+            return data.get("text")
+        if kind == "image":
+            return data
+        return data.get("value")
 
 
 @dataclass(frozen=True)
@@ -145,6 +174,18 @@ class Context:
     def snapshot(self) -> dict[str, Any]:
         """Every committed key and value."""
         return json.loads(self._session.snapshot())
+
+    def image(self, track_id: str = "camera") -> Image | None:
+        """The camera still currently recorded as ``obs.<track_id>``.
+
+        ``None`` when the track has no accepted still yet, or newer stills have replaced it
+        (the runtime keeps only the last few per track).
+        """
+        found = self._session.image(track_id)
+        if found is None:
+            return None
+        seq, captured_at_ms, codec, data = found
+        return Image(track_id, seq, captured_at_ms, codec, data)
 
     def commit(self, key: str, value: Any) -> None:
         """Writes `key` unconditionally."""

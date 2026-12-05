@@ -16,7 +16,8 @@ mod playback;
 mod speech;
 mod types;
 
-pub use media::{AudioTrack, SpeechSignal};
+use media::ImageRate;
+pub use media::{AudioTrack, ImageTrack, SpeechSignal};
 use playback::Playback;
 use speech::Speaking;
 pub use types::{Effect, Event, TaskOutcome, TaskSpec};
@@ -75,6 +76,8 @@ pub struct Counters {
     pub duplicate_commands: u64,
     /// Output audio frames dropped by the egress fence or out of chunk order.
     pub fenced_audio: u64,
+    /// Camera stills dropped under the visual sampling budget.
+    pub dropped_images: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +91,8 @@ struct ActiveOutput {
 pub struct SessionReducer {
     cfg: SessionConfig,
     audio_tracks: BTreeMap<String, AudioTrack>,
+    image_tracks: BTreeMap<String, ImageTrack>,
+    image_rate: HashMap<String, ImageRate>,
     playback_enabled: bool,
     playback: Option<Playback>,
     audio_output: Option<AudioOutputFormat>,
@@ -116,6 +121,8 @@ impl SessionReducer {
         Self {
             playback_enabled: cfg.features.iter().any(|f| f == FEATURE_PLAYBACK_ACK),
             audio_tracks: BTreeMap::new(),
+            image_tracks: BTreeMap::new(),
+            image_rate: HashMap::new(),
             playback: None,
             audio_output: cfg
                 .audio_output
@@ -229,6 +236,12 @@ impl SessionReducer {
                 to_seq,
                 reason,
             } => self.on_media_gap(track_id, from_seq, to_seq, reason),
+            Event::Image {
+                track_id,
+                seq,
+                captured_at_ms,
+                bytes,
+            } => self.on_image(now_ms, &track_id, seq, captured_at_ms, bytes),
             Event::OutputAudio {
                 output_id,
                 generation,

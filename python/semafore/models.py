@@ -69,13 +69,17 @@ def openai_compatible(
     base_url: str = "https://api.openai.com/v1",
     *,
     api_key_env: str | None = "OPENAI_API_KEY",
+    vision: bool = False,
 ) -> Model:
     """An OpenAI-compatible chat endpoint: OpenAI, vLLM, or vLLM served on Semafore.
 
     The API key is read from the ``api_key_env`` environment variable by the runtime and is
     never held by Python. Pass ``api_key_env=None`` for endpoints without a key.
+
+    With ``vision=True`` the model is shown the newest still of every camera track
+    (``video.input``) on each user turn, as ``image_url`` content parts.
     """
-    return Model(_native.Model.openai_compatible(model, base_url, api_key_env))
+    return Model(_native.Model.openai_compatible(model, base_url, api_key_env, vision))
 
 
 class Speech:
@@ -164,15 +168,19 @@ def openai_realtime(
     url: str = "wss://api.openai.com/v1/realtime",
     api_key_env: str | None = "OPENAI_API_KEY",
     transcribe_model: str | None = "gpt-4o-mini-transcribe",
+    vision: bool = False,
 ) -> Realtime:
     """OpenAI Realtime over WebSocket (24 kHz audio in and out).
 
     The provider's own turn detection is turned off: the runtime commits each utterance and
     asks for each reply. ``transcribe_model`` adds user transcripts to the conversation
-    history; ``None`` turns them off. The API key is read from ``api_key_env`` by the runtime
-    and is never held by Python.
+    history; ``None`` turns them off. ``vision`` shows the newest camera frame as an image
+    before each reply (``gpt-realtime`` and later). The API key is read from ``api_key_env``
+    by the runtime and is never held by Python.
     """
-    return Realtime(_native.Realtime.openai(model, url, api_key_env, voice, transcribe_model))
+    return Realtime(
+        _native.Realtime.openai(model, url, api_key_env, voice, transcribe_model, vision)
+    )
 
 
 def gemini_live(
@@ -190,7 +198,8 @@ def gemini_live(
 
     Gemini's own activity detection is turned off: the runtime marks each utterance. Gemini
     has no truncate message, so after an interruption the model keeps its full record of the
-    reply rather than only what the user heard. ``transcripts`` adds user and model
+    reply rather than only what the user heard. Camera frames stream to it as video as the
+    runtime accepts them (one per second by default). ``transcripts`` adds user and model
     transcripts. The API key is read from ``api_key_env`` by the runtime and is never held by
     Python.
     """
@@ -251,7 +260,9 @@ def fake_realtime(replies: Iterable[Mapping[str, Any]] = ()) -> Realtime:
     return Realtime(_native.Realtime.fake(json.dumps([dict(r) for r in replies])))
 
 
-def fake(scripts: Iterable[Iterable[Mapping[str, Any]]] | None = None) -> Model:
+def fake(
+    scripts: Iterable[Iterable[Mapping[str, Any]]] | None = None, *, vision: bool = False
+) -> Model:
     """A scripted model for tests and offline development.
 
     Each script is one reply, a list of steps; the last script repeats::
@@ -262,10 +273,12 @@ def fake(scripts: Iterable[Iterable[Mapping[str, Any]]] | None = None) -> Model:
         ])
 
     ``{tool}`` is replaced with the latest tool result. With no scripts it echoes the user.
+    With ``vision=True`` it is shown camera stills; the step ``{"kind": "images"}`` replies
+    with what it was shown, such as ``1 image: image/jpeg 48000 bytes``.
     """
     if scripts is None:
-        return Model(_native.Model.fake(None))
-    return Model(_native.Model.fake(json.dumps([list(s) for s in scripts])))
+        return Model(_native.Model.fake(None, vision))
+    return Model(_native.Model.fake(json.dumps([list(s) for s in scripts]), vision))
 
 
 def echo(delay_ms: int = 0) -> Model:

@@ -5,9 +5,11 @@
  * playing, the played prefix is acknowledged with `playback.ack`, so an interrupted reply is
  * kept in the agent's history only up to what the user actually heard. On
  * `output.invalidated` (barge-in, `interrupt()`, a newer turn) the old generation stops at once.
+ * Opus replies (`audio.opus`) are decoded with WebCodecs, in order, before they are scheduled.
  */
 
 import type { AgentConnection, Frame } from "./connection.ts";
+import { type PacketDecoder, type WebCodecs, WebCodecsOpusDecoder } from "./opus.ts";
 import { Feature, type OutputAudio, pcm16ToFloat, ProtocolError } from "./protocol.ts";
 
 /** Where audio goes. The browser implementation wraps an `AudioContext`. */
@@ -40,14 +42,24 @@ interface GenerationState {
 export interface PlayerOptions {
   /** Extra delay before the first frame of a reply, to absorb network jitter. Default 0.06 s. */
   leadSeconds?: number;
+  /** Decodes compressed reply audio; without one, frames are `s16le` PCM. */
+  decoder?: PacketDecoder;
+  /** Called when a packet cannot be decoded; its frame then plays as silence of no length. */
+  onError?: (error: Error) => void;
+  /** WebCodecs constructors for {@link ReplyPlayer.for}; defaults to the browser's. */
+  codecs?: Partial<WebCodecs>;
 }
 
-/** Plays `output.audio` frames from a connection that negotiated `audio.output` with PCM. */
+/** Plays `output.audio` frames from a connection that negotiated `audio.output`. */
 export class ReplyPlayer {
   #sink: AudioSink;
   #ack: AckSink | undefined;
   #sampleRate: number;
   #lead: number;
+  #decoder: PacketDecoder | undefined;
+  #onError: ((error: Error) => void) | undefined;
+  /** Decoded frames are scheduled in arrival order along this chain. */
+  #chain: Promise<void> = Promise.resolve();
   #generations = new Map<number, GenerationState>();
   /** Generations below this are closed: their audio is dropped. */
   #floor = 0;
@@ -60,6 +72,8 @@ export class ReplyPlayer {
     this.#sampleRate = sampleRate;
     this.#ack = ack;
     this.#lead = opts.leadSeconds ?? 0.06;
+    this.#decoder = opts.decoder;
+    this.#onError = opts.onError;
   }
 
   /** A player for `conn` that acknowledges playout when the session negotiated it. */
@@ -68,20 +82,23 @@ export class ReplyPlayer {
     if (format === undefined) {
       throw new ProtocolError("the session did not negotiate audio.output");
     }
-    if (format.codec !== "pcm_s16le" || format.channels !== 1) {
-      throw new ProtocolError(`unsupported reply audio ${format.codec}/${format.channels} ch: do not negotiate audio.opus`);
+    let decoder = opts.decoder;
+    if (format.codec === "opus") {
+      decoder ??= new WebCodecsOpusDecoder(format.sample_rate, format.channels, opts.codecs);
+    } else if (format.channels !== 1) {
+      throw new ProtocolError(`unsupported reply audio ${format.codec}/${format.channels} ch`);
     }
     const ack = conn.has(Feature.playbackAck)
       ? (id: string, g: number, s: number, e: number) => conn.ackPlayed(id, g, s, e)
       : undefined;
-    return new ReplyPlayer(sink, format.sample_rate, ack, opts);
+    return new ReplyPlayer(sink, format.sample_rate, ack, { ...opts, ...(decoder && { decoder }) });
   }
 
   /** Feeds any frame; returns true when the player used it. Call {@link tick} regularly. */
   handle(frame: Frame): boolean {
     switch (frame.type) {
       case "output.audio":
-        this.#audio(frame.payload);
+        this.#receive(frame.payload);
         return true;
       case "output.delta":
         this.#state(frame.payload.generation).outputId ??= frame.payload.output_id;
@@ -125,6 +142,17 @@ export class ReplyPlayer {
     }
   }
 
+  /** Settles once every frame handled so far has been decoded and scheduled. */
+  settled(): Promise<void> {
+    return this.#chain;
+  }
+
+  /** Stops everything and releases the decoder. */
+  close(): void {
+    this.stopBelow(Number.MAX_SAFE_INTEGER);
+    this.#decoder?.close();
+  }
+
   /** Seconds of reply audio scheduled but not yet played. */
   get buffered(): number {
     let latest = 0;
@@ -143,7 +171,27 @@ export class ReplyPlayer {
     return state;
   }
 
-  #audio(frame: OutputAudio): void {
+  #receive(frame: OutputAudio): void {
+    const decoder = this.#decoder;
+    if (decoder === undefined) {
+      this.#audio(frame, frame.data.length > 0 ? pcm16ToFloat(frame.data) : new Float32Array(0), this.#sampleRate);
+      return;
+    }
+    // Start decoding at once (the decoder keeps order); schedule in arrival order.
+    const decoded =
+      frame.data.length > 0 && frame.generation >= this.#floor
+        ? decoder.decode(frame.data).catch((e: unknown) => {
+            this.#onError?.(e instanceof Error ? e : new Error(String(e)));
+            return undefined;
+          })
+        : Promise.resolve(undefined);
+    this.#chain = this.#chain.then(async () => {
+      const audio = await decoded;
+      this.#audio(frame, audio?.samples ?? new Float32Array(0), audio?.sampleRate ?? this.#sampleRate);
+    });
+  }
+
+  #audio(frame: OutputAudio, samples: Float32Array, sampleRate: number): void {
     if (frame.generation < this.#floor) {
       return;
     }
@@ -154,10 +202,9 @@ export class ReplyPlayer {
     if (state.cursor < now) {
       state.cursor = now + this.#lead;
     }
-    if (frame.data.length > 0) {
-      const samples = pcm16ToFloat(frame.data);
-      state.sources.push(this.#sink.play(samples, this.#sampleRate, state.cursor));
-      state.cursor += samples.length / this.#sampleRate;
+    if (samples.length > 0) {
+      state.sources.push(this.#sink.play(samples, sampleRate, state.cursor));
+      state.cursor += samples.length / sampleRate;
     }
     if (frame.last) {
       state.complete.push({ chunkSeq: frame.chunkSeq, endsAt: state.cursor });

@@ -92,6 +92,7 @@ impl VllmOmni {
                 tool_calls: false,
                 truncate: true,
                 input_transcript: false,
+                video_input: false,
             },
             ref_audio: None,
             idle_timeout_s: 120,
@@ -454,6 +455,8 @@ impl State {
                     .map(|(id, _)| json!({"type": "response.cancel", "response_id": id}))
                     .collect()
             }
+            // Declared without video input; the runtime sends no frames.
+            RealtimeCommand::Image(_) => Vec::new(),
             RealtimeCommand::Truncate { tag, played_ms } => {
                 let Some(reply) = self.replies.remove(&tag) else {
                     return Vec::new();

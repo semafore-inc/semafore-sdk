@@ -46,11 +46,31 @@ pub enum Role {
     Tool,
 }
 
+/// An image attached to a user message, for models with [`Capabilities::vision`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageInput {
+    /// IANA media type, such as `image/jpeg`.
+    pub media_type: String,
+    pub data: std::sync::Arc<[u8]>,
+}
+
+impl ImageInput {
+    /// A `data:` URL with the image in base64, as OpenAI-compatible APIs accept it.
+    pub fn data_url(&self) -> String {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&self.data);
+        format!("data:{};base64,{b64}", self.media_type)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: Role,
     #[serde(default)]
     pub content: String,
+    /// Images shown with a user message. Sent only to models with vision; never serialized.
+    #[serde(skip)]
+    pub images: Vec<ImageInput>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,6 +82,7 @@ impl ChatMessage {
         Self {
             role,
             content: content.into(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
@@ -71,6 +92,7 @@ impl ChatMessage {
         Self {
             role: Role::Tool,
             content: content.into(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.into()),
         }
@@ -118,6 +140,9 @@ pub struct Capabilities {
     pub tool_calls: bool,
     /// Stops generating soon after cancellation (as opposed to only being ignored).
     pub cancel: bool,
+    /// Accepts images on user messages ([`ChatMessage::images`]).
+    #[serde(default)]
+    pub vision: bool,
 }
 
 #[derive(Debug, thiserror::Error)]

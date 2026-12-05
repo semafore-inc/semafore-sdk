@@ -11,13 +11,14 @@ sf.run(agent)
 """
 
 from . import client, models, testing, vad
-from .agent import Agent, Change, Context, Models, TaskContext, Utterance
+from .agent import Agent, Change, Context, Image, Models, TaskContext, Utterance
 from .runner import run, serve
 
 __all__ = [
     "Agent",
     "Change",
     "Context",
+    "Image",
     "Models",
     "TaskContext",
     "Utterance",

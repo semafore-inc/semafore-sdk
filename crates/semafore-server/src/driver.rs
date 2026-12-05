@@ -8,9 +8,10 @@
 use crate::audio::{AudioOptions, EchoTap, MediaPacket, RealtimeSink, TrackTask};
 use crate::duplex::{self, DuplexOptions, DuplexOutput};
 use crate::hooks::{AgentHooks, Change, SessionHandle, TaskRun, key_matches};
+use crate::images::{Image, ImagePacket, ImageStore, Pending};
 use crate::speech::{OutputPlan, Playout, SpeakJob, Speaker, SpeechOptions};
 use semafore_core::context::Key;
-use semafore_core::protocol::ErrorCode;
+use semafore_core::protocol::{ErrorCode, ImageCodec};
 use semafore_core::protocol::{
     FEATURE_AUDIO_INPUT, FEATURE_PLAYBACK_ACK, ServerFrame, ServerMessage,
 };
@@ -89,6 +90,9 @@ pub struct Session {
     pub frames: mpsc::Receiver<ServerFrame>,
     /// Binary media frames go in here. Use `try_send`: a full queue means drop the frame.
     pub media: mpsc::Sender<MediaPacket>,
+    /// Camera stills go in here (with `video.input`). Use `try_send`: a full queue means drop
+    /// the still; the next accepted one reports the gap.
+    pub images: mpsc::Sender<ImagePacket>,
     /// Binary output audio frames for the client come out here (with `audio.output`). They are
     /// not ordered with respect to `frames`; each frame's header names its generation and chunk.
     pub media_out: mpsc::Receiver<Vec<u8>>,
@@ -162,8 +166,16 @@ pub fn start_session_with_models(
     let (media_out_tx, media_out_rx) = mpsc::channel(opts.speech.queue.max(1));
     let (frames_tx, frames_rx) = mpsc::channel(opts.outbound_capacity);
     let (media_tx, media_rx) = mpsc::channel(opts.audio.queue.max(1));
+    let (images_tx, images_rx) = mpsc::channel(IMAGE_QUEUE);
     let context = Arc::new(RwLock::new(BTreeMap::new()));
-    let handle = SessionHandle::new(&opts.config.session_id, events_tx.clone(), context.clone());
+    let depth = opts.config.limits.max_pending_visual_samples as usize;
+    let images = Arc::new(RwLock::new(ImageStore::new(depth)));
+    let handle = SessionHandle::new(
+        &opts.config.session_id,
+        events_tx.clone(),
+        context.clone(),
+        images.clone(),
+    );
     let started = Instant::now();
     let reducer = SessionReducer::new(opts.config.clone(), 0);
     // Speak only with both a model and a negotiated format.
@@ -241,6 +253,9 @@ pub fn start_session_with_models(
         playback,
         live: Arc::new(AtomicBool::new(false)),
         tracks: HashMap::new(),
+        image_tracks: HashMap::new(),
+        images,
+        pending_images: Pending::default(),
         speech,
         speech_plan,
         speakers: HashMap::new(),
@@ -249,11 +264,12 @@ pub fn start_session_with_models(
         duplex,
         opts,
     };
-    let task = tokio::spawn(driver.run(events_rx, media_rx, rt_events));
+    let task = tokio::spawn(driver.run(events_rx, media_rx, images_rx, rt_events));
     Session {
         events: events_tx,
         frames: frames_rx,
         media: media_tx,
+        images: images_tx,
         media_out: media_out_rx,
         handle,
         task,
@@ -284,6 +300,10 @@ struct Duplex {
     down: Option<String>,
 }
 
+/// Camera stills queued between the transport and the driver. Stills are sampled at about one
+/// per second, so a short queue only absorbs bursts.
+const IMAGE_QUEUE: usize = 4;
+
 /// Replies kept for truncation after they end.
 const KEPT_REPLIES: u64 = 4;
 
@@ -310,6 +330,12 @@ struct Driver {
     live: Arc<AtomicBool>,
     /// Open audio tracks by `binary_id`: the track ID and its task's queue.
     tracks: HashMap<u16, (String, mpsc::Sender<MediaPacket>)>,
+    /// Open camera tracks by `binary_id`: the track ID and codec.
+    image_tracks: HashMap<u16, (String, ImageCodec)>,
+    /// Accepted stills, shared with [`SessionHandle`].
+    images: Arc<RwLock<ImageStore>>,
+    /// Stills waiting for the reducer's verdict on the current event.
+    pending_images: Pending,
     /// Speech model, present when replies are spoken.
     speech: Option<Arc<dyn SpeechModel>>,
     /// How spoken output is framed and encoded; set when the session speaks.
@@ -332,6 +358,7 @@ impl Driver {
         mut self,
         mut events: mpsc::Receiver<Event>,
         mut media: mpsc::Receiver<MediaPacket>,
+        mut images: mpsc::Receiver<ImagePacket>,
         mut realtime: Option<mpsc::Receiver<RealtimeEvent>>,
     ) -> SessionExit {
         let welcome = self.reducer.welcome(self.now_ms());
@@ -350,6 +377,7 @@ impl Driver {
                     Some(reject) => reject,
                     None => continue,
                 },
+                Some(packet) = images.recv() => self.route_image(packet),
                 Some(ev) = recv_realtime(&mut realtime) => {
                     for event in self.on_realtime(ev) {
                         if exit.is_none() {
@@ -371,6 +399,7 @@ impl Driver {
         self.observe(&event);
         let effects = self.reducer.handle(self.now_ms(), event);
         let exit = self.apply(effects);
+        self.pending_images.clear();
         self.live
             .store(self.reducer.output_live(), Ordering::Release);
         exit
@@ -393,6 +422,47 @@ impl Driver {
             tracing::debug!(track_id, "audio queue full; frame dropped");
         }
         None
+    }
+
+    /// Holds a still for the reducer, which decides whether it is accepted. Refuses a still for
+    /// no open camera track, or one that is plainly not in the track's codec.
+    fn route_image(&mut self, packet: ImagePacket) -> Event {
+        let Some((track_id, codec)) = self.image_tracks.get(&packet.binary_id).cloned() else {
+            return Event::Reject {
+                code: ErrorCode::InvalidTrack,
+                message: format!("no open camera track has binary_id {}", packet.binary_id),
+            };
+        };
+        if !codec.matches(&packet.payload) {
+            return Event::Reject {
+                code: ErrorCode::InvalidTrack,
+                message: format!(
+                    "still {} of `{track_id}` is not {}",
+                    packet.seq,
+                    codec.as_str()
+                ),
+            };
+        }
+        let bytes = packet.payload.len() as u64;
+        let seq = u64::from(packet.seq);
+        self.pending_images.hold(Image {
+            track_id: track_id.clone(),
+            seq,
+            captured_at_ms: packet.captured_at_ms,
+            codec,
+            data: Arc::from(packet.payload),
+            received_at: Instant::now(),
+        });
+        Event::Image {
+            track_id,
+            seq,
+            captured_at_ms: packet.captured_at_ms,
+            bytes,
+        }
+    }
+
+    fn images(&self) -> std::sync::RwLockWriteGuard<'_, ImageStore> {
+        self.images.write().unwrap_or_else(|e| e.into_inner())
     }
 
     fn open_track(&mut self, track: AudioTrack) {
@@ -477,6 +547,21 @@ impl Driver {
                 Effect::OpenAudioTrack(track) => self.open_track(track),
                 Effect::CloseAudioTrack { track_id } => {
                     self.tracks.retain(|_, (id, _)| *id != track_id);
+                }
+                Effect::OpenImageTrack(track) => {
+                    self.images().open(&track.track_id);
+                    self.image_tracks
+                        .insert(track.binary_id, (track.track_id, track.codec));
+                }
+                Effect::CloseImageTrack { track_id } => {
+                    self.image_tracks.retain(|_, (id, _)| *id != track_id);
+                    self.images().close(&track_id);
+                }
+                Effect::KeepImage { track_id, seq } => {
+                    if let Some(image) = self.pending_images.take(&track_id, seq) {
+                        self.stream_to_duplex(&image);
+                        self.images().keep(image);
+                    }
                 }
                 Effect::SendMedia(bytes) => match self.media_out.try_send(bytes.clone()) {
                     Ok(()) => {
@@ -671,6 +756,9 @@ impl Driver {
         let mut messages = Vec::with_capacity(self.history.len() + 1);
         messages.push(ChatMessage::new(Role::System, self.render_system()));
         messages.extend(self.history.iter().map(|e| e.message.clone()));
+        if self.model.capabilities().vision {
+            self.attach_stills(&mut messages);
+        }
         let turn = Turn {
             model: self.model.clone(),
             hooks: self.hooks.clone(),
@@ -684,6 +772,32 @@ impl Driver {
             segment,
         };
         tokio::spawn(turn.run(messages));
+    }
+
+    /// Shows a vision model the newest still of every camera track that is younger than
+    /// `visual_max_age_ms`, on the last user message (or a new one when there is none). Stills
+    /// stay out of the history: each turn sees the camera as it is now.
+    fn attach_stills(&self, messages: &mut Vec<ChatMessage>) {
+        let max_age = Duration::from_millis(u64::from(self.opts.config.limits.visual_max_age_ms));
+        let stills: Vec<_> = self
+            .images
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest_all()
+            .filter(|i| i.received_at.elapsed() <= max_age)
+            .map(Image::input)
+            .collect();
+        if stills.is_empty() {
+            return;
+        }
+        match messages.iter_mut().rev().find(|m| m.role == Role::User) {
+            Some(user) => user.images.extend(stills),
+            None => {
+                let mut user = ChatMessage::new(Role::User, "(camera)");
+                user.images = stills;
+                messages.push(user);
+            }
+        }
     }
 
     /// The system prompt plus every context key that is not a conversation turn.
@@ -719,6 +833,17 @@ impl Driver {
             d.instructions = instructions;
         }
         d.command(RealtimeCommand::Respond { tag: generation });
+    }
+
+    /// Sends an accepted camera still to a realtime model that sees video, as it arrives.
+    fn stream_to_duplex(&self, image: &Image) {
+        if let Some(d) = self
+            .duplex
+            .as_ref()
+            .filter(|d| d.caps.video_input && d.down.is_none())
+        {
+            d.command(RealtimeCommand::Image(image.input()));
+        }
     }
 
     /// Cuts the model's record of an interrupted reply to what the user heard.
@@ -1015,6 +1140,7 @@ impl Turn {
             messages.push(ChatMessage {
                 role: Role::Assistant,
                 content: text,
+                images: Vec::new(),
                 tool_calls: calls.clone(),
                 tool_call_id: None,
             });

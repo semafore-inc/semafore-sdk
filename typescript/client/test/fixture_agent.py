@@ -23,9 +23,21 @@ def main() -> None:
                 {"kind": "say", "text": "Hello from the agent.", "ms_per_word": 60},
                 {"kind": "say", "text": "I heard you speak.", "ms_per_word": 60},
                 {"kind": "say", "text": " ".join(["long"] * 40), "ms_per_word": 100},
+                {"kind": "say", "text": "Opus reply here.", "ms_per_word": 60},
             ]
         ),
     )
+
+    async def describe(ctx: sf.TaskContext) -> None:
+        still = ctx.image("camera")
+        if still is None or not still.data.startswith(b"\xff\xd8\xff"):
+            raise RuntimeError("no camera still")
+        ctx.commit("camera.description", f"{still.codec} {len(still.data)} bytes")
+
+    @agent.on("obs.camera")
+    async def look(ctx: sf.Context, change: sf.Change) -> None:
+        ctx.spawn(describe, reads=["obs.camera"])
+
     with serve_in_thread(agent) as url:
         print(url, flush=True)
         sys.stdin.read()

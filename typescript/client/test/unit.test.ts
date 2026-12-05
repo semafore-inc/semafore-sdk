@@ -1,16 +1,24 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  Camera,
+  CameraTrack,
   decodeOutputAudio,
   encodeAudioFrame,
+  encodeImageFrame,
+  IMAGE_HEADER_LEN,
+  LatencyMeter,
+  OnsetDetector,
+  percentile,
   Framer,
   floatToPcm16,
   pcm16ToFloat,
   ProtocolError,
   ReplyPlayer,
   Resampler,
+  scaledSize,
 } from "../src/index.ts";
-import type { AudioSink, Frame } from "../src/index.ts";
+import type { AgentConnection, AudioSink, Frame } from "../src/index.ts";
 
 function outputFrame(gen: number, chunk: number, seq: number, last: boolean, samples: number): Uint8Array {
   const out = new Uint8Array(24 + samples * 2);
@@ -168,4 +176,111 @@ test("invalidation and newer generations stop older audio, which is never acknow
   assert.deepEqual(sink.played.map((x) => x.stopped), [true, true, true, false]);
   // A reply that starts late begins at now, not in the past.
   assert.equal(sink.played[3]?.at, 5);
+});
+
+test("camera stills use the runtime's 16-byte header with a u64 capture time", () => {
+  const f = encodeImageFrame(258, 0x01020304, 2 ** 40 + 5, new Uint8Array([0xff, 0xd8]));
+  assert.deepEqual([...f], [3, 0, 1, 2, 1, 2, 3, 4, 0, 0, 1, 0, 0, 0, 0, 5, 0xff, 0xd8]);
+  assert.equal(IMAGE_HEADER_LEN, 16);
+  assert.throws(() => encodeImageFrame(1, 0, 0, new Uint8Array()), ProtocolError);
+  assert.throws(() => encodeImageFrame(0, 1, 0, new Uint8Array()), ProtocolError);
+  assert.throws(() => encodeImageFrame(1, 1, -1, new Uint8Array()), ProtocolError);
+});
+
+test("stills are scaled down to the widest allowed size, keeping their aspect", () => {
+  assert.deepEqual(scaledSize(1280, 720, 640), { width: 640, height: 360 });
+  assert.deepEqual(scaledSize(320, 240, 640), { width: 320, height: 240 });
+  assert.deepEqual(scaledSize(0, 0, 640), { width: 0, height: 0 });
+});
+
+test("the camera sampler sends stills, skips empty or oversized ones, and stops on close", async () => {
+  const sent: Uint8Array[] = [];
+  const commands: string[] = [];
+  const conn = {
+    limits: { max_image_bytes: 1_000 },
+    _elapsedMs: () => 42,
+    _sendBinary: (b: Uint8Array) => sent.push(b),
+    _command: (kind: string) => (commands.push(kind), "cmd_1"),
+  } as unknown as AgentConnection;
+  const track = new CameraTrack(conn, "camera", 2, "jpeg");
+  const stills: Array<Uint8Array | null> = [new Uint8Array(100).fill(1), null, new Uint8Array(2_000)];
+  let stopped = false;
+  const camera = new Camera(track, async () => stills.shift() ?? null, 1, () => (stopped = true));
+  assert.equal(await camera.sample(), true);
+  assert.equal(await camera.sample(), false); // no frame yet
+  assert.equal(await camera.sample(), false); // larger than max_image_bytes
+  assert.deepEqual([camera.sent, camera.skipped], [1, 2]);
+  assert.equal(sent.length, 1);
+  const header = new DataView(sent[0]!.buffer);
+  assert.deepEqual([header.getUint8(0), header.getUint16(2), header.getUint32(4)], [3, 2, 1]);
+  assert.equal(header.getBigUint64(8), 42n);
+  camera.close();
+  assert.ok(stopped && track.closed);
+  assert.deepEqual(commands, ["track.close"]);
+  assert.equal(await camera.sample(), false);
+  assert.throws(() => new Camera(track, async () => null, 0), RangeError);
+});
+
+test("percentiles use nearest rank", () => {
+  assert.equal(percentile([], 50), null);
+  assert.equal(percentile([30, 10, 20], 50), 20);
+  assert.equal(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 95), 10);
+  assert.equal(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 90), 9);
+});
+
+test("the latency meter times interrupts, barge-ins and first output from the page's view", () => {
+  let now = 0;
+  const m = new LatencyMeter(() => now);
+  const delta = (generation: number): Frame => ({
+    type: "output.delta",
+    payload: { output_id: `out_${generation}`, generation, context_version: 1, chunk_seq: 1, text: "x" },
+  } as Frame);
+  const audio = (generation: number, bytes = 4): Frame => ({
+    type: "output.audio",
+    payload: { binaryId: 1, seq: 1, generation, chunkSeq: 1, last: bytes === 0, data: new Uint8Array(bytes) },
+  });
+  const invalidated = (generation: number, reason: string): Frame => ({
+    type: "output.invalidated",
+    payload: { generation, next_generation: generation + 1, reason },
+  } as Frame);
+
+  m.turnSent(); // typed turn at 0
+  now = 300;
+  m.observe(delta(1));
+  now = 450;
+  m.observe(audio(1, 0)); // an empty final frame is not sound
+  now = 500;
+  m.observe(audio(1));
+  m.speechOnset(false); // not audible yet in the caller's view: ignored
+  now = 900;
+  m.speechOnset(true); // the user talks over the reply
+  now = 1_000;
+  m.speechOnset(true); // still the same onset
+  now = 1_180;
+  m.observe(invalidated(1, "barge_in"));
+  now = 2_000;
+  m.observe({ type: "input.speech", payload: { track_id: "mic", state: "ended", start_us: 0, end_us: 1 } } as Frame);
+  now = 2_700;
+  m.observe(audio(2));
+  now = 3_000;
+  m.interruptSent();
+  now = 3_040;
+  m.observe(invalidated(2, "user_interrupt"));
+
+  const s = m.samples();
+  assert.deepEqual(s.typed_to_first_output, [300]);
+  assert.deepEqual(s.typed_to_first_audio, [500]);
+  assert.deepEqual(s.barge_in_to_invalidation, [280]);
+  assert.deepEqual(s.barge_in_to_next_output, [1_520]);
+  assert.deepEqual(s.speech_end_to_first_audio, [700]);
+  assert.deepEqual(s.interrupt_to_invalidation, [40]);
+  assert.deepEqual(m.summary().interrupt_to_invalidation, { count: 1, p50: 40, p95: 40, max: 40 });
+});
+
+test("the onset detector fires once per loud run", () => {
+  const d = new OnsetDetector(0.1, 2, 3);
+  const loud = new Float32Array(320).fill(0.5);
+  const quiet = new Float32Array(320);
+  const fired = [loud, loud, loud, quiet, loud, loud, quiet, quiet, quiet, loud, loud].map((f) => d.push(f));
+  assert.deepEqual(fired, [false, true, false, false, false, false, false, false, false, false, true]);
 });

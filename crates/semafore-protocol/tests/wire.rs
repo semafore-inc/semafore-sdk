@@ -121,3 +121,37 @@ fn committed_schemas_match_types() {
         "protocol/runtime/v1 is out of date for {drift:?}; run `SEMAFORE_BLESS=1 cargo test -p semafore-protocol`"
     );
 }
+
+#[test]
+fn track_open_takes_audio_or_image_codecs() {
+    let audio: TrackOpen = serde_json::from_value(serde_json::json!({
+        "track_id": "mic", "binary_id": 1, "codec": "pcm_s16le", "sample_rate": 16000, "channels": 1
+    }))
+    .unwrap();
+    assert_eq!(audio.codec, TrackCodec::Audio(AudioCodec::PcmS16le));
+    let camera: TrackOpen = serde_json::from_value(serde_json::json!({
+        "track_id": "camera", "binary_id": 2, "codec": "webp"
+    }))
+    .unwrap();
+    assert_eq!(camera.codec, TrackCodec::Image(ImageCodec::Webp));
+    assert_eq!((camera.sample_rate, camera.channels), (0, 0));
+    let wire = serde_json::to_value(&camera).unwrap();
+    assert_eq!(wire["codec"], "webp");
+    assert!(
+        serde_json::from_value::<TrackOpen>(serde_json::json!({
+            "track_id": "x", "binary_id": 3, "codec": "gif"
+        }))
+        .is_err()
+    );
+}
+
+#[test]
+fn image_signatures() {
+    assert!(ImageCodec::Jpeg.matches(&[0xFF, 0xD8, 0xFF, 0xE0]));
+    assert!(!ImageCodec::Jpeg.matches(b"\x89PNG\r\n\x1a\n"));
+    assert!(ImageCodec::Png.matches(b"\x89PNG\r\n\x1a\nIHDR"));
+    assert!(ImageCodec::Webp.matches(b"RIFF\0\0\0\0WEBPVP8 "));
+    assert!(!ImageCodec::Webp.matches(b"RIFF\0\0\0\0WAVE"));
+    assert!(!ImageCodec::Png.matches(b""));
+    assert_eq!(ImageCodec::Webp.media_type(), "image/webp");
+}

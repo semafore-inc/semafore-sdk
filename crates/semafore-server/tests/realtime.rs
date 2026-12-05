@@ -378,6 +378,7 @@ impl RealtimeModel for Unreachable {
             tool_calls: false,
             truncate: false,
             input_transcript: false,
+            video_input: false,
         }
     }
 
@@ -415,4 +416,61 @@ async fn a_model_that_cannot_connect_fails_each_turn_cleanly() {
             }
         }
     }
+}
+
+/// A JPEG-signed camera still in a kind-3 frame.
+fn still(seq: u32, captured_at_ms: u64) -> Vec<u8> {
+    let payload = [0xFF, 0xD8, 0xFF, 0xE0, seq as u8, 0xFF, 0xD9];
+    binary::encode_image(&binary::ImageFrame {
+        binary_id: 7,
+        seq,
+        captured_at_ms,
+        payload: &payload,
+    })
+}
+
+async fn images_seen(fake: &FakeRealtime, video_input: bool) -> Vec<Vec<u8>> {
+    let mut fake = fake.clone();
+    fake.caps.video_input = video_input;
+    let url = start(runtime(&fake, Arc::new(NoHooks))).await;
+    let (mut ws, welcome) = connect(&url, &["text.control", "video.input"], &[]).await;
+    let open = json!({"track_id": "camera", "binary_id": 7, "codec": "jpeg"});
+    send_json(&mut ws, frame(&welcome, "track.open", open, Some("c1"))).await;
+    next(&mut ws, Duration::from_secs(5))
+        .await
+        .expect("track.open result");
+    // The budget runs on arrival time: a still right after the first is dropped, one sent
+    // 800 ms later (past the 750 ms slack of a 1/s budget) is accepted.
+    for (seq, at, wait_ms) in [(1, 0, 0), (2, 10, 0), (3, 810, 800)] {
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        ws.send(Message::Binary(still(seq, at).into()))
+            .await
+            .unwrap();
+    }
+    send_json(&mut ws, say(&welcome, 1, "what do you see")).await;
+    loop {
+        match next(&mut ws, Duration::from_secs(5)).await {
+            Some(Got::Json(f)) if f["type"] == "output.completed" => break,
+            Some(_) => {}
+            None => panic!("no reply"),
+        }
+    }
+    fake.commands()
+        .into_iter()
+        .filter_map(|c| match c {
+            RealtimeCommand::Image(i) => Some(i.data.to_vec()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn accepted_camera_stills_stream_to_a_realtime_model_that_sees_video() {
+    let fake = FakeRealtime::new(vec![]);
+    let seen = images_seen(&fake, true).await;
+    assert_eq!(seen.len(), 2, "only stills the sampler accepted");
+    assert_eq!((seen[0][4], seen[1][4]), (1, 3));
+
+    let blind = FakeRealtime::new(vec![]);
+    assert!(images_seen(&blind, false).await.is_empty());
 }

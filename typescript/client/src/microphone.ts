@@ -1,12 +1,14 @@
 /**
  * Microphone capture for the browser: getUserMedia, an AudioWorklet tap, resampling to the
- * track's rate and 20 ms `s16le` frames on an {@link AudioTrack}. Speech detection, echo
+ * track's rate and 20 ms frames on an {@link AudioTrack}: `s16le` PCM, or Opus packets encoded
+ * with WebCodecs when the session negotiated `audio.opus` and the browser can encode it. Speech detection, echo
  * cancellation against the reply and barge-in run in the runtime; the browser's own echo
  * cancellation stays on by default as a first stage.
  */
 
 import type { AgentConnection, AudioTrack } from "./connection.ts";
-import { floatToPcm16, Resampler } from "./protocol.ts";
+import { opusSupported, type PacketEncoder, type WebCodecs, WebCodecsOpusEncoder } from "./opus.ts";
+import { Feature, floatToPcm16, ProtocolError, Resampler } from "./protocol.ts";
 
 const TAP = `
 class SemaforeTap extends AudioWorkletProcessor {
@@ -51,14 +53,23 @@ export class Framer {
 export interface MicrophoneOptions {
   /** Track ID on the session. Default `mic`. */
   trackId?: string;
-  /** Rate sent to the runtime. Default 16 000 Hz. */
+  /**
+   * `opus` (needs `audio.opus` and a WebCodecs Opus encoder), `pcm_s16le`, or `auto`: Opus when
+   * both are there, else PCM. Default `auto`.
+   */
+  codec?: "auto" | "opus" | "pcm_s16le";
+  /** Rate sent to the runtime. Default 48 000 Hz for Opus, 16 000 Hz for PCM. */
   sampleRate?: number;
+  /** WebCodecs constructors; defaults to the browser's. */
+  codecs?: Partial<WebCodecs>;
   /** Frame length in milliseconds. Default 20. */
   frameMs?: number;
   /** Extra `getUserMedia` audio constraints. */
   constraints?: MediaTrackConstraints;
   /** Reuse an existing context (one per page is best: it shares the clock with playback). */
   context?: AudioContext;
+  /** Called with every frame sent (float samples at the track's rate), for meters. */
+  onFrame?: (frame: Float32Array) => void;
 }
 
 /** A live microphone streaming into a session. */
@@ -69,6 +80,7 @@ export class Microphone {
   #node: AudioWorkletNode;
   #source: MediaStreamAudioSourceNode;
   #ownsContext: boolean;
+  #encoder: PacketEncoder | undefined;
   #muted = false;
 
   private constructor(
@@ -89,7 +101,8 @@ export class Microphone {
 
   /** Asks for the microphone and starts streaming. Call from a user gesture. */
   static async open(conn: AgentConnection, opts: MicrophoneOptions = {}): Promise<Microphone> {
-    const rate = opts.sampleRate ?? 16_000;
+    const opus = await useOpus(conn, opts);
+    const rate = opts.sampleRate ?? (opus ? 48_000 : 16_000);
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: 1,
@@ -110,8 +123,13 @@ export class Microphone {
       }
       const source = context.createMediaStreamSource(stream);
       const node = new AudioWorkletNode(context, "semafore-tap", { numberOfInputs: 1, numberOfOutputs: 0 });
-      const track = conn.openAudio(opts.trackId ?? "mic", { sampleRate: rate, channels: 1 });
+      const track = conn.openAudio(opts.trackId ?? "mic", {
+        sampleRate: rate,
+        channels: 1,
+        codec: opus ? "opus" : "pcm_s16le",
+      });
       const mic = new Microphone(track, context, stream, node, source, ownsContext);
+      const send = opus ? mic.#opusSender(rate, opts.codecs) : (f: Float32Array) => track.sendPcm(floatToPcm16(f));
       const resampler = new Resampler(context.sampleRate, rate);
       const framer = new Framer(Math.round((rate * (opts.frameMs ?? 20)) / 1000));
       node.port.onmessage = (ev: MessageEvent<Float32Array>) => {
@@ -119,8 +137,9 @@ export class Microphone {
           return;
         }
         for (const frame of framer.push(resampler.process(ev.data))) {
+          opts.onFrame?.(frame);
           try {
-            track.sendPcm(floatToPcm16(frame));
+            send(frame);
           } catch {
             mic.close();
             return;
@@ -143,6 +162,22 @@ export class Microphone {
     }
   }
 
+  #opusSender(rate: number, codecs: Partial<WebCodecs> | undefined): (frame: Float32Array) => void {
+    const encoder = new WebCodecsOpusEncoder(
+      (packet) => {
+        try {
+          this.track.sendPcm(packet);
+        } catch {
+          this.close();
+        }
+      },
+      { sampleRate: rate, onError: () => this.close() },
+      codecs,
+    );
+    this.#encoder = encoder;
+    return (frame) => encoder.encode(frame);
+  }
+
   /** Stops sending audio without closing the track. */
   set muted(value: boolean) {
     this.#muted = value;
@@ -155,6 +190,7 @@ export class Microphone {
   /** Releases the microphone and closes the track. */
   close(): void {
     this.#node.port.onmessage = null;
+    this.#encoder?.close();
     this.#source.disconnect();
     this.#node.disconnect();
     for (const t of this.#stream.getTracks()) {
@@ -169,4 +205,19 @@ export class Microphone {
       void this.context.close();
     }
   }
+}
+
+/** Whether a microphone with these options sends Opus. */
+async function useOpus(conn: AgentConnection, opts: MicrophoneOptions): Promise<boolean> {
+  const codec = opts.codec ?? "auto";
+  if (codec === "pcm_s16le") {
+    return false;
+  }
+  const can =
+    conn.has(Feature.audioOpus) &&
+    (await opusSupported({ sampleRate: opts.sampleRate ?? 48_000, encode: true }, opts.codecs));
+  if (codec === "opus" && !can) {
+    throw new ProtocolError("Opus needs audio.opus and a WebCodecs Opus encoder");
+  }
+  return can;
 }

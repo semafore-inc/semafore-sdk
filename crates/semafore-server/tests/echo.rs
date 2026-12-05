@@ -105,7 +105,7 @@ async fn call_with(echo: bool, user: Option<(u64, u64)>, seconds: u64, codec: Au
     let open = TrackOpen {
         track_id: "mic".into(),
         binary_id: 7,
-        codec: AudioCodec::PcmS16le,
+        codec: AudioCodec::PcmS16le.into(),
         sample_rate: RATE as u32,
         channels: 1,
     };

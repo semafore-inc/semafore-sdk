@@ -10,7 +10,7 @@ import { createInterface } from "node:readline";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type AgentConnection, connectAgent, type Frame, ReplyPlayer, RuntimeRefused } from "../src/index.ts";
-import type { AudioSink } from "../src/index.ts";
+import type { AudioSink, DecodedAudio, PacketDecoder } from "../src/index.ts";
 
 const python = fileURLToPath(new URL("../../../python/.venv/bin/python", import.meta.url));
 const fixture = fileURLToPath(new URL("./fixture_agent.py", import.meta.url));
@@ -39,7 +39,8 @@ after(() => {
 });
 
 // The fixture's realtime model is one scripted instance shared by every session, so its replies
-// are used in test order: "Hello from the agent.", "I heard you speak.", then 40 slow words.
+// are used in test order: "Hello from the agent.", "I heard you speak.", 40 slow words, then
+// "Opus reply here." (the camera test uses no model).
 
 /** A sink on a manual clock: playback is instant, so every chunk counts as heard on tick. */
 class InstantSink implements AudioSink {
@@ -176,6 +177,89 @@ test("an interrupt cuts a long reply mid-way and the player stops its audio", as
     assert.ok(Date.now() - started < 1_000, "invalidation arrives promptly");
     assert.ok(stopped.length > 0 && stopped.every((s) => s === 1), "every scheduled source stopped");
     assert.ok(conn.generation > generation);
+  } finally {
+    conn.close();
+  }
+});
+
+test("a camera still reaches agent code, which reads it in a fenced task", async () => {
+  const conn = await connectAgent(url, { required: ["text.control", "video.input"], optional: ["task.status"] });
+  try {
+    assert.equal(conn.limits["max_image_bytes"], 256 * 1024);
+    const camera = conn.openCamera("camera");
+    const opened = await next(conn);
+    assert.equal(opened.type, "command.ack");
+    // A 40 KB still: larger than any control frame, within max_image_bytes.
+    const still = new Uint8Array(40_000).fill(7);
+    still.set([0xff, 0xd8, 0xff, 0xe0]);
+    camera.sendImage(still);
+    for (;;) {
+      const f = await next(conn);
+      const task = f.payload as { name?: string; state?: string; deps?: unknown };
+      if (f.type === "task.status" && task.name?.endsWith("describe")) {
+        assert.notEqual(task.state, "failed", JSON.stringify(task));
+        if (task.state === "accepted") {
+          assert.deepEqual(task.deps, [{ key: "obs.camera", version: 1 }]);
+          break;
+        }
+      }
+    }
+    // A still in the wrong format is refused without ending the session.
+    camera.sendImage(new Uint8Array([1, 2, 3]));
+    const refused = await conn.recv();
+    assert.equal(refused?.type, "runtime.error");
+    assert.equal((refused?.payload as { code: string }).code, "invalid_track");
+    assert.throws(() => camera.sendImage(new Uint8Array(300 * 1024)), /max_image_bytes/);
+  } finally {
+    conn.close();
+  }
+});
+
+test("with audio.opus the reply arrives as Opus packets, decoded in order and acknowledged", async () => {
+  const conn = await connectAgent(url, { optional: [...AUDIO.optional, "audio.opus"] });
+  try {
+    assert.ok(conn.has("audio.opus"));
+    assert.equal(conn.audioOutput?.codec, "opus");
+    const rate = conn.audioOutput?.sample_rate ?? 0;
+    assert.equal(rate, 24_000);
+    // Node has no WebCodecs: stand in for the decoder, 40 ms per packet as the runtime sends.
+    const packets: number[] = [];
+    const decoder: PacketDecoder = {
+      async decode(packet: Uint8Array): Promise<DecodedAudio> {
+        packets.push(packet.length);
+        return { samples: new Float32Array((rate * 40) / 1000), sampleRate: rate };
+      },
+      close() {},
+    };
+    const sink = new InstantSink();
+    const acks: Array<[number, number]> = [];
+    const ack = new ReplyPlayer(
+      sink,
+      rate,
+      (id, g, s, e) => {
+        acks.push([s, e]);
+        conn.ackPlayed(id, g, s, e);
+      },
+      { decoder },
+    );
+    conn.sendText("speak opus");
+    let text = "";
+    let last: number | undefined;
+    const ended = new Set<number>();
+    while (last === undefined || ended.size < last) {
+      const f = await next(conn);
+      ack.handle(f);
+      if (f.type === "output.delta") text += f.payload.text;
+      if (f.type === "output.completed") last = f.payload.last_chunk_seq;
+      if (f.type === "output.audio" && f.payload.last) ended.add(f.payload.chunkSeq);
+    }
+    await ack.settled();
+    sink.currentTime = 1e9;
+    ack.tick();
+    assert.equal(text, "Opus reply here.");
+    assert.ok(packets.length >= 4 && packets.every((n) => n > 0), `packets ${packets.join(",")}`);
+    assert.ok(Math.abs(sink.seconds - packets.length * 0.04) < 1e-6);
+    assert.deepEqual(acks, [[1, last]]);
   } finally {
     conn.close();
   }
