@@ -1,83 +1,51 @@
-//! The action store on PostgreSQL, for Semafore-hosted runtimes (feature `postgres`).
+//! The [`StoreBackend`] on PostgreSQL, for Semafore-hosted runtimes (feature `postgres`).
 //!
-//! It keeps the [`SqliteStore`](crate::store::SqliteStore) guarantees with the same calls.
-//! SQLite serializes every change on the database file; here every change first takes a
-//! transaction-scoped advisory lock on its session, then runs at `READ COMMITTED`, so it sees
-//! everything committed before it and changes to one session run one after another, while
-//! different sessions proceed in parallel. An action is claimed once, a decision is consumed
-//! once, and a session end or intent change lands either before a claim (cancelling it) or
-//! after it. `expire`, which spans sessions, locks each affected session in sorted order.
-//! A deadlock, serialization failure or unique-key race is retried from the start; any other
-//! database error is [`StoreError::Unavailable`] and dispatch fails closed.
+//! Session documents and names live in two tables; every call is one statement, and the
+//! document compare-and-set is `UPDATE … WHERE version = $n`. The D4 rules themselves run in
+//! [`DocStore`], identically on every backend.
 //!
-//! (A first version relied on `SERIALIZABLE` alone. Its own race test starved `end_session`
-//! behind sixty concurrent claims until it ran out of retries.)
+//! (Before the document model this store implemented the rules in SQL, with a per-session
+//! advisory lock; a first version on `SERIALIZABLE` alone starved `end_session` behind sixty
+//! concurrent claims in its own race test.)
 //!
-//! The synchronous [`postgres`] client runs on a thread the store owns, so the calls work
+//! The synchronous [`postgres`] client runs on a thread the backend owns, so the calls work
 //! from any thread, inside a tokio runtime or not. A closed connection is reopened on the
 //! next call; a call that cannot reach the database fails closed.
 
-mod ops;
-
+use crate::backend::{Saved, StoreBackend, Stored, Summary};
+use crate::docstore::DocStore;
 use crate::store::StoreError;
-use postgres::error::SqlState;
-use postgres::{Client, Config, IsolationLevel, NoTls, Transaction};
+use postgres::{Client, Config, NoTls};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// How many times a transaction is retried after a deadlock, serialization failure or
-/// unique-key race.
-const MAX_ATTEMPTS: u32 = 16;
+/// Durable actions in a PostgreSQL database.
+pub type PostgresStore = DocStore<PostgresBackend>;
+
 /// Bounds how long connecting may take before the store reports itself unavailable.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Arbitrary constant naming the advisory lock that serializes schema creation.
 const MIGRATION_LOCK: i64 = 0x5e3a_f0de_ac71_0b5d;
 
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS semafore_actions (
-    seq BIGINT GENERATED ALWAYS AS IDENTITY,
-    action_id TEXT PRIMARY KEY,
-    proposal_id TEXT NOT NULL UNIQUE,
-    session_id TEXT NOT NULL,
-    tenant TEXT NOT NULL,
-    proposal TEXT NOT NULL,
-    state TEXT NOT NULL,
-    reason TEXT,
-    result TEXT,
-    authorization_json TEXT,
-    effect_key TEXT NOT NULL UNIQUE,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    first_attempt_at BIGINT,
-    provider_ref TEXT,
-    reconciliation_owner TEXT,
-    revoke_requested BOOLEAN NOT NULL DEFAULT FALSE,
-    claim_owner TEXT,
-    expires_at BIGINT NOT NULL,
-    updated_at BIGINT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS semafore_actions_session ON semafore_actions(session_id);
-CREATE INDEX IF NOT EXISTS semafore_actions_open ON semafore_actions(tenant, state);
-CREATE TABLE IF NOT EXISTS semafore_action_decisions (
-    decision_id TEXT PRIMARY KEY,
-    proposal_id TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    consumed_at BIGINT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS semafore_action_sessions (
+CREATE TABLE IF NOT EXISTS semafore_action_docs (
     session_id TEXT PRIMARY KEY,
-    owner TEXT NOT NULL,
-    owner_epoch BIGINT NOT NULL,
-    ended_at BIGINT,
-    end_reason TEXT
-);
-CREATE TABLE IF NOT EXISTS semafore_action_intents (
-    session_id TEXT NOT NULL,
-    key TEXT NOT NULL,
     version BIGINT NOT NULL,
-    PRIMARY KEY (session_id, key)
+    doc BYTEA NOT NULL,
+    tenant TEXT,
+    next_expiry BIGINT,
+    unresolved BOOLEAN NOT NULL
+);
+CREATE INDEX IF NOT EXISTS semafore_action_docs_expiry
+    ON semafore_action_docs(next_expiry) WHERE next_expiry IS NOT NULL;
+CREATE INDEX IF NOT EXISTS semafore_action_docs_unresolved
+    ON semafore_action_docs(tenant) WHERE unresolved;
+CREATE TABLE IF NOT EXISTS semafore_action_names (
+    name TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL
 );
 ";
 
@@ -91,8 +59,8 @@ pub enum PgTls {
     Verify { extra_roots: Option<PathBuf> },
 }
 
-/// Actions in a PostgreSQL database.
-pub struct PostgresStore {
+/// Session documents in a PostgreSQL database.
+pub struct PostgresBackend {
     jobs: mpsc::Sender<Job>,
 }
 
@@ -105,39 +73,15 @@ struct Link {
     client: Option<Client>,
 }
 
-/// An error inside a transaction: a refusal or bad data from the store's own logic, or a
-/// database error that may be worth retrying.
-enum Fail {
-    Store(StoreError),
-    Db(postgres::Error),
-}
-
-impl From<StoreError> for Fail {
-    fn from(e: StoreError) -> Self {
-        Self::Store(e)
-    }
-}
-
-impl From<postgres::Error> for Fail {
-    fn from(e: postgres::Error) -> Self {
-        Self::Db(e)
-    }
-}
-
 fn unavailable(e: impl std::fmt::Display) -> StoreError {
     StoreError::Unavailable(e.to_string())
 }
 
-fn retryable(e: &postgres::Error) -> bool {
-    matches!(
-        e.code(),
-        Some(c) if *c == SqlState::T_R_SERIALIZATION_FAILURE
-            || *c == SqlState::T_R_DEADLOCK_DETECTED
-            || *c == SqlState::UNIQUE_VIOLATION
-    )
+fn big(v: u64) -> Result<i64, StoreError> {
+    i64::try_from(v).map_err(|_| unavailable(format!("{v} does not fit BIGINT")))
 }
 
-impl PostgresStore {
+impl PostgresBackend {
     /// Connects with the transport security the URL asks for, as libpq names it: TLS is
     /// required and verified unless `sslmode=disable` (`prefer` and `allow` are tightened to
     /// verified TLS, never downgraded); `sslrootcert=<path>` adds a PEM CA bundle such as the
@@ -193,16 +137,15 @@ impl PostgresStore {
         Ok(Self { jobs })
     }
 
-    /// Runs `f` in one transaction on the connection thread, retrying it from the start after
-    /// a deadlock, serialization failure or unique-key race. `f` takes its session lock
-    /// first. Refusals commit (an expired claim cancels the action); errors roll back.
-    fn write<T: Send + 'static>(
+    /// Runs `f` with the live client on the connection thread. A database error fails the
+    /// call closed; a closed connection is reopened on the next call.
+    fn run<T: Send + 'static>(
         &self,
-        f: impl Fn(&mut Transaction<'_>) -> Result<T, Fail> + Send + 'static,
+        f: impl FnOnce(&mut Client) -> Result<T, postgres::Error> + Send + 'static,
     ) -> Result<T, StoreError> {
         let (reply, answer) = mpsc::sync_channel(1);
         let job: Job = Box::new(move |link: &mut Link| {
-            let _ = reply.send(link.transact(&f));
+            let _ = reply.send(link.client().and_then(|c| f(c).map_err(unavailable)));
         });
         self.jobs
             .send(job)
@@ -210,6 +153,18 @@ impl PostgresStore {
         answer
             .recv()
             .map_err(|_| unavailable("connection thread stopped"))?
+    }
+}
+
+impl DocStore<PostgresBackend> {
+    /// See [`PostgresBackend::from_url`].
+    pub fn from_url(url: &str) -> Result<Self, StoreError> {
+        Ok(Self::new(PostgresBackend::from_url(url)?))
+    }
+
+    /// See [`PostgresBackend::connect`].
+    pub fn connect(url: &str, tls: PgTls) -> Result<Self, StoreError> {
+        Ok(Self::new(PostgresBackend::connect(url, tls)?))
     }
 }
 
@@ -227,42 +182,129 @@ impl Link {
         }
         Ok(self.client.as_mut().expect("connected above"))
     }
+}
 
-    fn transact<T>(
-        &mut self,
-        f: &impl Fn(&mut Transaction<'_>) -> Result<T, Fail>,
-    ) -> Result<T, StoreError> {
-        let mut last = None;
-        for _ in 0..MAX_ATTEMPTS {
-            let client = self.client()?;
-            let mut tx = client
-                .build_transaction()
-                .isolation_level(IsolationLevel::ReadCommitted)
-                .start()
-                .map_err(unavailable)?;
-            let out = f(&mut tx);
-            let failure = match out {
-                Err(Fail::Db(e)) => e,
-                Err(Fail::Store(e @ StoreError::Unavailable(_))) => return Err(e),
-                Ok(v) => match tx.commit() {
-                    Ok(()) => return Ok(v),
-                    Err(e) => e,
-                },
-                Err(Fail::Store(refusal)) => match tx.commit() {
-                    Ok(()) => return Err(refusal),
-                    Err(e) => e,
-                },
-            };
-            if !retryable(&failure) {
-                return Err(unavailable(failure));
-            }
-            last = Some(failure);
-        }
-        Err(unavailable(format!(
-            "gave up after {MAX_ATTEMPTS} attempts: {}",
-            last.map(|e| e.to_string()).unwrap_or_default()
-        )))
+impl StoreBackend for PostgresBackend {
+    fn load(&self, session_id: &str) -> Result<Option<Stored>, StoreError> {
+        let id = session_id.to_owned();
+        let row = self.run(move |c| {
+            c.query_opt(
+                "SELECT version, doc FROM semafore_action_docs WHERE session_id = $1",
+                &[&id],
+            )
+            .map(|r| r.map(|r| (r.get::<_, i64>(0), r.get::<_, Vec<u8>>(1))))
+        })?;
+        row.map(|(v, doc)| {
+            Ok(Stored {
+                version: u64::try_from(v).map_err(|_| unavailable("negative version"))?,
+                doc,
+            })
+        })
+        .transpose()
     }
+
+    fn save(
+        &self,
+        session_id: &str,
+        expected: Option<u64>,
+        doc: &[u8],
+        summary: &Summary,
+    ) -> Result<Saved, StoreError> {
+        let (id, doc, tenant) = (session_id.to_owned(), doc.to_vec(), summary.tenant.clone());
+        let expiry = summary.next_expiry_ms.map(big).transpose()?;
+        let unresolved = summary.unresolved;
+        let expected = expected.map(big).transpose()?;
+        let changed = self.run(move |c| match expected {
+            None => c.execute(
+                "INSERT INTO semafore_action_docs
+                   (session_id, version, doc, tenant, next_expiry, unresolved)
+                 VALUES ($1, 1, $2, $3, $4, $5) ON CONFLICT (session_id) DO NOTHING",
+                &[&id, &doc, &tenant, &expiry, &unresolved],
+            ),
+            Some(v) => c.execute(
+                "UPDATE semafore_action_docs SET version = $2 + 1, doc = $3, tenant = $4,
+                   next_expiry = $5, unresolved = $6 WHERE session_id = $1 AND version = $2",
+                &[&id, &v, &doc, &tenant, &expiry, &unresolved],
+            ),
+        })?;
+        Ok(if changed == 1 {
+            Saved::Ok
+        } else {
+            Saved::Conflict
+        })
+    }
+
+    fn reserve(&self, name: &str, session_id: &str) -> Result<String, StoreError> {
+        let (name, id) = (name.to_owned(), session_id.to_owned());
+        self.run(move |c| {
+            // One statement: either our insert's row, or the existing one.
+            let row = c.query_one(
+                "WITH ins AS (
+                   INSERT INTO semafore_action_names (name, session_id) VALUES ($1, $2)
+                   ON CONFLICT (name) DO NOTHING RETURNING session_id)
+                 SELECT session_id FROM ins
+                 UNION ALL
+                 SELECT session_id FROM semafore_action_names WHERE name = $1
+                 LIMIT 1",
+                &[&name, &id],
+            );
+            match row {
+                Ok(r) => Ok(r.get(0)),
+                // A concurrent insert committed between our snapshot and the conflict check:
+                // it is visible to a fresh statement.
+                Err(_) => c
+                    .query_one(
+                        "SELECT session_id FROM semafore_action_names WHERE name = $1",
+                        &[&name],
+                    )
+                    .map(|r| r.get(0)),
+            }
+        })
+    }
+
+    fn lookup(&self, name: &str) -> Result<Option<String>, StoreError> {
+        let name = name.to_owned();
+        self.run(move |c| {
+            c.query_opt(
+                "SELECT session_id FROM semafore_action_names WHERE name = $1",
+                &[&name],
+            )
+            .map(|r| r.map(|r| r.get(0)))
+        })
+    }
+
+    fn expiring(&self, now_ms: u64) -> Result<Vec<String>, StoreError> {
+        let now = big(now_ms)?;
+        self.run(move |c| {
+            c.query(
+                "SELECT session_id FROM semafore_action_docs WHERE next_expiry < $1
+                 ORDER BY session_id",
+                &[&now],
+            )
+            .map(|rows| rows.iter().map(|r| r.get(0)).collect())
+        })
+    }
+
+    fn unresolved(&self, tenant: &str) -> Result<Vec<String>, StoreError> {
+        let tenant = tenant.to_owned();
+        self.run(move |c| {
+            c.query(
+                "SELECT session_id FROM semafore_action_docs WHERE tenant = $1 AND unresolved
+                 ORDER BY session_id",
+                &[&tenant],
+            )
+            .map(|rows| rows.iter().map(|r| r.get(0)).collect())
+        })
+    }
+}
+
+fn migrate(client: &mut Client) -> Result<(), StoreError> {
+    let mut tx = client.transaction().map_err(unavailable)?;
+    // Concurrent CREATE TABLE IF NOT EXISTS can still collide in the catalog; take a lock.
+    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
+        .map_err(unavailable)?;
+    tx.batch_execute(SCHEMA).map_err(unavailable)?;
+    tx.commit().map_err(unavailable)
 }
 
 /// Splits `sslrootcert` out of a URL's query (the client library does not know it) and
@@ -293,15 +335,6 @@ fn tls_from_url(url: &str) -> (String, PgTls) {
         PgTls::Verify { extra_roots: root }
     };
     (url, tls)
-}
-
-fn migrate(client: &mut Client) -> Result<(), StoreError> {
-    let mut tx = client.transaction().map_err(unavailable)?;
-    // Concurrent CREATE TABLE IF NOT EXISTS can still collide in the catalog; take a lock.
-    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
-        .map_err(unavailable)?;
-    tx.batch_execute(SCHEMA).map_err(unavailable)?;
-    tx.commit().map_err(unavailable)
 }
 
 fn rustls_connector(

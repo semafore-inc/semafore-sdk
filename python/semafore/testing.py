@@ -7,7 +7,7 @@ import json
 import logging
 import selectors
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -16,7 +16,25 @@ from . import _native
 from .agent import Agent
 from .runner import serve
 
-__all__ = ["SimFrame", "run_conformance", "run_transcript", "serve_in_thread", "simulate"]
+__all__ = [
+    "SimFrame",
+    "check_store_backend",
+    "run_conformance",
+    "run_transcript",
+    "serve_in_thread",
+    "simulate",
+]
+
+
+def check_store_backend(open_backend: Callable[[], Any]) -> dict[str, str | None]:
+    """Runs the durable-action backend test kit against your :class:`semafore.stores.StoreBackend`.
+
+    ``open_backend()`` must return a new backend object on the same, initially empty
+    database each time it is called (the kit opens several, as separate runtimes would).
+    Returns ``{check: None if it passed, else what went wrong}``; trust a backend with real
+    effects only when every value is ``None``.
+    """
+    return dict(_native.check_store_backend(open_backend))
 
 
 def run_transcript(transcript: str | Path | dict[str, Any]) -> dict[str, Any]:

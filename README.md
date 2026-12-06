@@ -8,7 +8,7 @@ wire contract: [Plan 29 D2](../docs/plan/29-agent-runtime-contract.md).
 |---|---|
 | `semafore-protocol` | Wire types (source of truth for `protocol/runtime/v1/*.schema.json`) and version negotiation |
 | `semafore-core` | Session reducer, versioned context, task machine, bounded edges, dynamic stream graph, conformance harness |
-| `semafore-actions` | Durable actions (Plan 29 D4): proposals, signed decisions, atomic claims; SQLite store, PostgreSQL store behind feature `postgres` |
+| `semafore-actions` | Durable actions (Plan 29 D4): proposals, signed decisions, atomic claims; one document per session over a small `StoreBackend` (SQLite, PostgreSQL behind feature `postgres`, in-memory, or Python backends such as SQLAlchemy) with a backend test kit |
 
 ```bash
 make sdk-test       # fmt, clippy -D warnings, tests, schema drift, conformance transcripts

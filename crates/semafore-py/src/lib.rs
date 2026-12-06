@@ -10,6 +10,7 @@ mod client;
 mod hooks;
 mod provider;
 mod sim;
+mod store_backend;
 
 use hooks::PyHooks;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -701,6 +702,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyServer>()?;
     m.add_class::<actions::PyActionStore>()?;
     m.add_function(wrap_pyfunction!(actions::sign_decision, m)?)?;
+    m.add_function(wrap_pyfunction!(store_backend::check_store_backend, m)?)?;
     m.add_function(wrap_pyfunction!(actions::decision_public_key, m)?)?;
     m.add_function(wrap_pyfunction!(actions::action_digest, m)?)?;
     m.add_class::<client::PyClient>()?;

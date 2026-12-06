@@ -155,6 +155,10 @@ pub fn fresh_store() -> Arc<dyn ActionStore> {
 pub fn shared_database(name: &str) -> Box<dyn Fn() -> Arc<dyn ActionStore>> {
     match postgres_url(POSTGRES_ENV) {
         Some(url) => postgres_database(&url),
+        None if std::env::var("SEMAFORE_TEST_STORE").as_deref() == Ok("memory") => {
+            let shared = Arc::new(semafore_actions::MemoryBackend::new());
+            Box::new(move || Arc::new(semafore_actions::DocStore::new(shared.clone())))
+        }
         None => {
             if name == "fresh" {
                 return Box::new(|| Arc::new(SqliteStore::in_memory().unwrap()));

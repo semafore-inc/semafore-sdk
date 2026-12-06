@@ -34,14 +34,16 @@ def store(**kw) -> sf.ActionStore:
     return sf.ActionStore.in_memory(tenant="t1", app="a1", decision_keys=keys, **kw)
 
 
-def booking_agent(policy="confirm", *, fail=None, readback=True, window=None) -> sf.Agent:
+def booking_agent(
+    policy="confirm", *, fail=None, readback=True, window=None, action_store=None
+) -> sf.Agent:
     model = sf.models.fake(
         [
             [{"kind": "tool_call", "name": "book_table", "arguments": ARGS}],
             [{"kind": "text", "text": "{tool}"}],
         ]
     )
-    agent = sf.Agent("host", model, action_store=store())
+    agent = sf.Agent("host", model, action_store=action_store or store())
     applied: dict = {}
 
     @agent.action(policy=policy, idempotency_window=window)

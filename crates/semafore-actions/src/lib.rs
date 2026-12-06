@@ -18,26 +18,33 @@
 //! Every function takes the time as milliseconds since the Unix epoch, so tests and replays
 //! are deterministic.
 
+pub mod backend;
 pub mod canonical;
+pub mod conformance;
 pub mod decision;
+pub mod doc;
+pub mod docstore;
 pub mod engine;
 pub mod fake;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+pub mod sqlite;
 pub mod store;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub use backend::{MemoryBackend, Saved, StoreBackend, Stored, Summary};
 pub use canonical::{canonical_json, digest};
 pub use decision::{Decision, DecisionError, DecisionVerifier, Verdict};
+pub use docstore::DocStore;
 pub use engine::{
     Dispatch, EffectError, EffectOutcome, EffectRequest, Engine, Executor, Idempotency, Readback,
 };
 #[cfg(feature = "postgres")]
 pub use postgres::{PgTls, PostgresStore};
-pub use store::{ActionStore, Claim, StoreError, Transition};
+pub use store::{ActionStore, Claim, SqliteStore, StoreError, Transition};
 
 /// Where an action's authority comes from: the tenant, the app and its serving revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

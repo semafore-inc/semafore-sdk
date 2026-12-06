@@ -31,3 +31,8 @@ playback accounting with 422 (ADR-079 describes that gateway mode for apps witho
 Durable actions (`@agent.action`) record proposals and outcomes in an `ActionStore`: a SQLite
 file for a single runtime, or a `postgres://` URL (verified TLS unless `sslmode=disable`;
 `sslrootcert=` adds a CA bundle) when several runtimes of the app must share one record.
+Any other SQLAlchemy URL (`mysql+pymysql://...`, with `pip install 'semafore[sql]'` and the
+driver) works the same way, and `ActionStore(backend=...)` takes your own storage class from
+`semafore.stores`; check one with `semafore.testing.check_store_backend` before relying on it.
+Stores from before 2026-12-05 used other tables and are not migrated: drain or reconcile
+their unresolved actions first.

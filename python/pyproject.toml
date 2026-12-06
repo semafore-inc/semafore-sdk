@@ -19,6 +19,8 @@ classifiers = [
 # Long-tail providers written in Python (semafore.providers).
 anthropic = ["anthropic>=2.17,<3"]
 providers = ["httpx>=0.28,<1"]
+# Durable-action stores in any SQLAlchemy database (semafore.stores.SqlAlchemyBackend).
+sql = ["sqlalchemy>=2.0,<3"]
 
 [project.scripts]
 semafore = "semafore.cli:main"

@@ -2,14 +2,15 @@
 //! exchanged with `Agent._execute_action` / `_readback_action`, and the backend helpers that
 //! sign decisions.
 
+use crate::store_backend::PyBackend;
 use crate::{runtime_err, value_err};
 use pyo3::prelude::*;
-use semafore_actions::PostgresStore;
 use semafore_actions::decision::{self, Decision, DecisionVerifier};
 use semafore_actions::store::SqliteStore;
 use semafore_actions::{
     ActionStore, EffectError, EffectOutcome, Idempotency, Policy, Readback, Scope,
 };
+use semafore_actions::{DocStore, PostgresStore};
 use semafore_server::{ActionSpec, Actions};
 use serde::Deserialize;
 use serde_json::Value;
@@ -32,8 +33,12 @@ impl PyActionStore {
     /// is a `postgres://` URL (verified TLS unless `sslmode=disable`; `sslrootcert=` adds a
     /// CA bundle). `None` keeps actions in memory, for tests only. `decision_keys` is
     /// `kid=<base64url public key>[,...]`.
+    ///
+    /// `backend` is a Python object with the methods of `semafore.stores.StoreBackend`; it
+    /// replaces `path`.
     #[new]
-    #[pyo3(signature = (path, decision_keys, tenant, app, ttl_ms=300_000, reconciliation_owner="customer".to_owned()))]
+    #[pyo3(signature = (path, decision_keys, tenant, app, ttl_ms=300_000, reconciliation_owner="customer".to_owned(), backend=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         path: Option<String>,
         decision_keys: &str,
@@ -41,6 +46,7 @@ impl PyActionStore {
         app: String,
         ttl_ms: u64,
         reconciliation_owner: String,
+        backend: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         if tenant.is_empty() || app.is_empty() {
             return Err(value_err("tenant and app must not be empty"));
@@ -49,12 +55,18 @@ impl PyActionStore {
             return Err(value_err("ttl_ms must be positive"));
         }
         let verifier = DecisionVerifier::from_config(decision_keys).map_err(value_err)?;
-        let store: Arc<dyn ActionStore> = match path {
-            Some(url) if is_postgres_url(&url) => {
-                Arc::new(PostgresStore::from_url(&url).map_err(runtime_err)?)
-            }
-            Some(p) => Arc::new(SqliteStore::open(p).map_err(runtime_err)?),
-            None => Arc::new(SqliteStore::in_memory().map_err(runtime_err)?),
+        if backend.is_some() && path.is_some() {
+            return Err(value_err("give either a path or a backend, not both"));
+        }
+        let store: Arc<dyn ActionStore> = match (backend, path) {
+            (Some(b), _) => Arc::new(DocStore::new(PyBackend::new(b))),
+            (None, path) => match path {
+                Some(url) if is_postgres_url(&url) => {
+                    Arc::new(PostgresStore::from_url(&url).map_err(runtime_err)?)
+                }
+                Some(p) => Arc::new(SqliteStore::open(p).map_err(runtime_err)?),
+                None => Arc::new(SqliteStore::in_memory().map_err(runtime_err)?),
+            },
         };
         Ok(Self {
             store,

@@ -80,12 +80,21 @@ class Applied:
     provider_ref: str | None = None
 
 
+def _is_sqlalchemy_url(path: str | os.PathLike[str] | None) -> bool:
+    """A URL the native stores do not open themselves."""
+    if not isinstance(path, str) or "://" not in path:
+        return False
+    return path.split("://", 1)[0] not in ("postgres", "postgresql")
+
+
 class ActionStore:
     """Where actions are recorded, and the public keys that may sign decisions.
 
     ``path`` is a SQLite file that survives restarts, or a ``postgres://`` URL for a
     PostgreSQL database shared by every runtime of the app (TLS is required and verified
-    unless the URL says ``sslmode=disable``; ``sslrootcert=<path>`` adds a CA bundle).
+    unless the URL says ``sslmode=disable``; ``sslrootcert=<path>`` adds a CA bundle). Any
+    other URL (``mysql+pymysql://...``) opens a :class:`semafore.stores.SqlAlchemyBackend`;
+    ``backend=`` takes your own :class:`semafore.stores.StoreBackend` instead of a path.
     ``decision_keys`` is ``kid=<base64url public key>[,...]`` and defaults to
     ``$SEMAFORE_DECISION_KEYS``; without keys, ``"confirm"`` actions are proposed but never run.
     ``tenant`` and ``app`` are bound into every proposal and must match what the backend signs.
@@ -100,10 +109,17 @@ class ActionStore:
         decision_keys: str | None = None,
         ttl: float = 300.0,
         reconciliation_owner: str = "customer",
+        backend: Any = None,
     ) -> None:
         """Opens or creates the store; ``None`` keeps it in memory (tests only)."""
         if ttl <= 0:
             raise ValueError("ttl must be positive")
+        if backend is not None and path is not None:
+            raise ValueError("give either a path or a backend, not both")
+        if backend is None and _is_sqlalchemy_url(path):
+            from .stores import SqlAlchemyBackend
+
+            backend, path = SqlAlchemyBackend(os.fspath(path)), None  # type: ignore[arg-type]
         keys = decision_keys if decision_keys is not None else os.environ.get(DECISION_KEYS_ENV, "")
         self.tenant = tenant
         self.app = app
@@ -114,6 +130,7 @@ class ActionStore:
             app,
             int(ttl * 1000),
             reconciliation_owner,
+            backend,
         )
 
     @classmethod
