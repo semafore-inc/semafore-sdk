@@ -7,6 +7,7 @@ members = [
     "crates/semafore-models",
     "crates/semafore-server",
     "crates/semafore-media",
+    "crates/semafore-actions",
 ]
 
 [workspace.package]
@@ -14,7 +15,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/rkd0608/semafore-sdk"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [workspace.dependencies]
 semafore-protocol = { path = "crates/semafore-protocol", version = "0.1.0" }
@@ -22,6 +23,7 @@ semafore-core = { path = "crates/semafore-core", version = "0.1.0" }
 semafore-models = { path = "crates/semafore-models", version = "0.1.0" }
 semafore-server = { path = "crates/semafore-server", version = "0.1.0" }
 semafore-media = { path = "crates/semafore-media", version = "0.1.0" }
+semafore-actions = { path = "crates/semafore-actions", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1"
@@ -37,6 +39,7 @@ tokio-tungstenite = "0.29"
 tracing = "0.1"
 opus = "0.4"
 tract-onnx = "0.23"
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

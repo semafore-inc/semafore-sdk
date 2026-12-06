@@ -191,6 +191,23 @@ class AgentConnection:
         self._frame("task.cancel", {"task_id": task_id}, command_id)
         return command_id
 
+    def replay(self, after_server_seq: int) -> str:
+        """Asks for the reliable events after ``after_server_seq`` (after a reattach).
+
+        They arrive with their original ``server_seq``, then a ``command.ack`` whose result
+        is ``replayed``. If they are no longer retained the runtime sends ``runtime.error
+        replay_unavailable`` and a ``runtime.snapshot`` to resume from instead.
+        """
+        return self._command("runtime.replay", {"after_server_seq": after_server_seq})
+
+    def decide(self, token: str) -> str:
+        """Relays a decision your backend signed (needs ``action.proposal``).
+
+        Returns the command ID; a refusal arrives as ``runtime.error invalid_decision``.
+        The client cannot make or alter a decision.
+        """
+        return self._command("action.decide", {"token": token})
+
     def ack_played(
         self, output_id: str, generation: int, start: int, end: int, *, confirm: bool = False
     ) -> str | None:

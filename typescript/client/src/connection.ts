@@ -218,6 +218,25 @@ export class AgentConnection implements AsyncIterable<Frame> {
   }
 
   /**
+   * Asks for the reliable events after `afterServerSeq` (after a reattach). They arrive with
+   * their original `server_seq`, then a `command.ack` with result `replayed`; if they are no
+   * longer retained the runtime sends `runtime.error` `replay_unavailable` and a
+   * `runtime.snapshot` to resume from instead.
+   */
+  replay(afterServerSeq: number): string {
+    return this._command("runtime.replay", { after_server_seq: afterServerSeq });
+  }
+
+  /**
+   * Relays a decision your backend signed for an `action.proposed` (needs `action.proposal`).
+   * Returns the command ID; a refusal arrives as `runtime.error` `invalid_decision`. The
+   * client cannot make or alter a decision: the token is checked against the backend's key.
+   */
+  decide(token: string): string {
+    return this._command("action.decide", { token });
+  }
+
+  /**
    * Reports chunks `start..=end` of an output as played (needs `playback.ack`). Ranges must
    * continue the played prefix. An interrupted reply stays in the agent's history only up to
    * the last acknowledged chunk.

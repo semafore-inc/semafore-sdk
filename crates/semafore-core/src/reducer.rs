@@ -11,8 +11,10 @@
 //!
 //! Cancellation ([`Effect::CancelGeneration`], [`Effect::CancelTask`]) only saves compute.
 
+mod actions;
 mod media;
 mod playback;
+mod resident;
 mod speech;
 mod types;
 
@@ -29,8 +31,7 @@ use semafore_protocol::{
     AudioOutputFormat, ClientFrame, ClientMessage, CommandAck, ErrorCode, FEATURE_AUDIO_OUTPUT,
     FEATURE_PLAYBACK_ACK, GapReason, InvalidationReason, Limits, ObservationData, ObservationGap,
     ObservationSubmit, OutputCompleted, OutputDelta, OutputInvalidated, PROTOCOL_VERSION,
-    RetryScope, RuntimeError, RuntimeSnapshot, RuntimeWelcome, ServerFrame, ServerMessage,
-    TaskState,
+    RetryScope, RuntimeError, ServerFrame, ServerMessage, TaskState,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -49,6 +50,8 @@ pub struct SessionConfig {
     /// Format of spoken output. Speech is enabled when this is set and `audio.output` was
     /// negotiated; the runtime sets it from its speech model.
     pub audio_output: Option<AudioOutputFormat>,
+    /// How many reliable events are kept for `runtime.replay` (0 keeps none).
+    pub replay_events: usize,
 }
 
 impl SessionConfig {
@@ -63,6 +66,7 @@ impl SessionConfig {
             command_window_ttl_ms: 10 * 60 * 1000,
             max_commands: 256,
             audio_output: None,
+            replay_events: 256,
         }
     }
 }
@@ -94,6 +98,8 @@ pub struct SessionReducer {
     image_tracks: BTreeMap<String, ImageTrack>,
     image_rate: HashMap<String, ImageRate>,
     playback_enabled: bool,
+    actions_enabled: bool,
+    actions: BTreeMap<String, semafore_protocol::ActionStatus>,
     playback: Option<Playback>,
     audio_output: Option<AudioOutputFormat>,
     speaking: Option<Speaking>,
@@ -112,6 +118,12 @@ pub struct SessionReducer {
     reply_to: Option<String>,
     counters: Counters,
     out: Vec<Effect>,
+    /// Reliable events kept for replay, oldest first (never `runtime.welcome`).
+    retained: std::collections::VecDeque<ServerFrame>,
+    /// Highest `server_seq` dropped from `retained`: replay must start after it.
+    evicted_through: u64,
+    /// The transport is detached (resident grace); output is fenced until reattach.
+    detached: bool,
 }
 
 impl SessionReducer {
@@ -120,6 +132,11 @@ impl SessionReducer {
             CommandLedger::new("cw_1", now_ms, cfg.command_window_ttl_ms, cfg.max_commands);
         Self {
             playback_enabled: cfg.features.iter().any(|f| f == FEATURE_PLAYBACK_ACK),
+            actions_enabled: cfg
+                .features
+                .iter()
+                .any(|f| f == semafore_protocol::FEATURE_ACTION_PROPOSAL),
+            actions: BTreeMap::new(),
             audio_tracks: BTreeMap::new(),
             image_tracks: BTreeMap::new(),
             image_rate: HashMap::new(),
@@ -144,6 +161,9 @@ impl SessionReducer {
             reply_to: None,
             counters: Counters::default(),
             out: Vec::new(),
+            retained: std::collections::VecDeque::new(),
+            evicted_through: 0,
+            detached: false,
             cfg,
         }
     }
@@ -183,15 +203,7 @@ impl SessionReducer {
 
     /// The `runtime.welcome` frame for the current attachment.
     pub fn welcome(&mut self, now_ms: u64) -> Vec<Effect> {
-        let msg = ServerMessage::RuntimeWelcome(RuntimeWelcome {
-            version: self.cfg.version.clone(),
-            features: self.cfg.features.clone(),
-            revision: self.cfg.revision.clone(),
-            limits: self.cfg.limits.clone(),
-            command_window: self.ledger.window(now_ms),
-            audio_output: self.audio_output.clone(),
-        });
-        self.send(msg);
+        self.send_welcome(now_ms);
         std::mem::take(&mut self.out)
     }
 
@@ -218,6 +230,10 @@ impl SessionReducer {
                 reason,
             } => self.on_output_failed(&output_id, generation, &reason),
             Event::Reject { code, message } => self.error(code, &message, RetryScope::None),
+            Event::ActionProposed(p) => self.on_action_proposed(p),
+            Event::ActionStatus(s) => self.on_action_status(s),
+            Event::Detach => self.on_detach(),
+            Event::Attach { epoch } => self.on_attach(now_ms, epoch),
             Event::Speech { track_id, signal } => self.on_speech(&track_id, signal),
             Event::Utterance {
                 track_id,
@@ -264,6 +280,15 @@ impl SessionReducer {
             );
         }
         // The attachment check precedes dedupe so a stale attachment cannot read an outcome.
+        // While detached no attachment is current: frames still queued from the lost
+        // transport are refused, and the client learns so on replay.
+        if self.detached {
+            return self.error(
+                ErrorCode::StaleAttachment,
+                "the session is detached",
+                RetryScope::AfterReattach,
+            );
+        }
         if let Err(code) = self.gate.check(frame.attachment_epoch) {
             return self.error(
                 code,
@@ -312,10 +337,11 @@ impl SessionReducer {
             ClientMessage::ObservationSubmit(obs) => self.on_observation(obs),
             ClientMessage::InteractionInterrupt(i) => self.on_interrupt(i.generation),
             ClientMessage::TaskCancel(c) => self.on_task_cancel(&c.task_id),
-            ClientMessage::RuntimeReplay(_) => self.on_replay(),
+            ClientMessage::RuntimeReplay(r) => self.on_replay(r.after_server_seq),
             ClientMessage::PlaybackAck(ack) => self.on_playback_ack(&ack),
             ClientMessage::TrackOpen(open) => self.on_track_open(open),
             ClientMessage::TrackClose(close) => self.on_track_close(&close.track_id),
+            ClientMessage::ActionDecide(d) => self.on_decide(d.token),
         };
         if let Some(id) = command_id {
             self.ledger.complete(&id, result.clone());
@@ -377,23 +403,6 @@ impl SessionReducer {
         } else {
             json!({"status": "noop"})
         }
-    }
-
-    fn on_replay(&mut self) -> Value {
-        // S1 retains no replay buffer. Say so explicitly and give a snapshot to resync from.
-        self.error(
-            ErrorCode::ReplayUnavailable,
-            "this runtime does not retain events for replay",
-            RetryScope::ReadStatus,
-        );
-        let snapshot = RuntimeSnapshot {
-            through_server_seq: self.server_seq + 1,
-            context_version: self.context.seq(),
-            output_generation: self.generation,
-            tasks: self.tasks.values().map(TaskRecord::status).collect(),
-        };
-        self.send(ServerMessage::RuntimeSnapshot(snapshot));
-        json!({"status": "replay_unavailable"})
     }
 
     // ---- turns and output -------------------------------------------------------------
@@ -762,6 +771,10 @@ impl SessionReducer {
             reply_to: self.reply_to.clone(),
             body,
         }));
+        if let Some(Effect::Send(frame)) = self.out.last() {
+            let frame = frame.clone();
+            self.retain(frame);
+        }
     }
 }
 

@@ -23,6 +23,7 @@ mod openai_realtime;
 pub mod realtime;
 mod speech;
 mod vllm_omni;
+pub mod world;
 
 pub use fake::{FakeModel, FakeStep};
 pub use gemini_live::{GEMINI_INPUT_RATE, GEMINI_LIVE_URL, GEMINI_OUTPUT_RATE, GeminiLive};
@@ -34,6 +35,10 @@ pub use realtime::{
 };
 pub use speech::{FakeSpeech, OpenAiSpeech, PcmDecoder, SpeechFormat, SpeechModel, SpeechRequest};
 pub use vllm_omni::{VLLM_OMNI_INPUT_RATE, VLLM_OMNI_OUTPUT_RATE, VllmOmni};
+pub use world::{
+    FakeWorld, FrameCodec, WorldAction, WorldCapabilities, WorldConnection, WorldControl,
+    WorldEvent, WorldFormat, WorldFrame, WorldModel, WorldSetup,
+};
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 

@@ -8,10 +8,12 @@ wire contract: [Plan 29 D2](../docs/plan/29-agent-runtime-contract.md).
 |---|---|
 | `semafore-protocol` | Wire types (source of truth for `protocol/runtime/v1/*.schema.json`) and version negotiation |
 | `semafore-core` | Session reducer, versioned context, task machine, bounded edges, dynamic stream graph, conformance harness |
+| `semafore-actions` | Durable actions (Plan 29 D4): proposals, signed decisions, atomic claims; SQLite store, PostgreSQL store behind feature `postgres` |
 
 ```bash
 make sdk-test       # fmt, clippy -D warnings, tests, schema drift, conformance transcripts
 make sdk-schemas    # regenerate protocol/runtime/v1 after changing protocol types
+make sdk-pg-test    # semafore-actions on PostgreSQL 17 with verified TLS (throwaway Docker container)
 ```
 
 Licensed under Apache-2.0.

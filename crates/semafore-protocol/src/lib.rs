@@ -43,6 +43,15 @@ pub const FEATURE_AUDIO_OPUS: &str = "audio.opus";
 /// is recorded as `obs.<track_id>`; the runtime keeps its bytes for agent code and for vision
 /// models. Image frames may be up to `max_image_bytes`, larger than control frames.
 pub const FEATURE_VIDEO_INPUT: &str = "video.input";
+/// Behind the Semafore gateway the session survives transport loss for a grace period and
+/// a reattached client resumes with `runtime.replay` (ADR-077).
+pub const FEATURE_RESIDENT_REATTACH: &str = "resident.reattach";
+
+/// Optional feature: durable actions (Plan 29 D4). The runtime announces each action the
+/// model proposes with `action.proposed` and every change of its state with `action.status`.
+/// An action that needs confirmation runs only after the client relays a decision signed by
+/// the customer backend with `action.decide`; the transport grant authorizes no effect.
+pub const FEATURE_ACTION_PROPOSAL: &str = "action.proposal";
 
 /// Sample rates an Opus track may declare.
 pub const OPUS_SAMPLE_RATES: [u32; 5] = [8_000, 12_000, 16_000, 24_000, 48_000];
@@ -113,6 +122,15 @@ pub enum ClientMessage {
     TrackOpen(TrackOpen),
     #[serde(rename = "track.close")]
     TrackClose(TrackClose),
+    #[serde(rename = "action.decide")]
+    ActionDecide(ActionDecide),
+}
+
+/// Relays a decision the customer backend signed for a proposed action (see
+/// `semafore_actions::decision` for the token format). The client cannot make or change one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ActionDecide {
+    pub token: String,
 }
 
 /// Opens an input media track. Its frames then arrive as binary frames tagged `binary_id`
@@ -291,6 +309,10 @@ pub enum ServerMessage {
     RuntimeError(RuntimeError),
     #[serde(rename = "input.speech")]
     InputSpeech(InputSpeech),
+    #[serde(rename = "action.proposed")]
+    ActionProposed(ActionProposed),
+    #[serde(rename = "action.status")]
+    ActionStatus(ActionStatus),
 }
 
 impl ServerMessage {
@@ -307,6 +329,8 @@ impl ServerMessage {
             Self::RuntimeSnapshot(_) => "runtime.snapshot",
             Self::RuntimeError(_) => "runtime.error",
             Self::InputSpeech(_) => "input.speech",
+            Self::ActionProposed(_) => "action.proposed",
+            Self::ActionStatus(_) => "action.status",
         }
     }
 }
@@ -481,6 +505,42 @@ pub struct TaskStatus {
     pub reason: Option<String>,
 }
 
+/// An action the model proposed, as written to the durable store. The backend recomputes
+/// `argument_digest` from `arguments` before signing a decision for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ActionProposed {
+    pub proposal_id: String,
+    pub action_id: String,
+    pub name: String,
+    pub schema_version: u32,
+    /// Canonical arguments (keys sorted at every level).
+    pub arguments: serde_json::Value,
+    /// `sha256:<hex>` of the canonical arguments.
+    pub argument_digest: String,
+    /// `confirm` (waits for a signed decision) or `permit` (authorized by a scoped policy).
+    pub policy: String,
+    pub generation: u64,
+    pub expires_at_ms: u64,
+}
+
+/// The state of an action changed. States follow D4: `awaiting_confirmation`, `authorized`,
+/// `executing`, `succeeded`, `failed`, `unknown`, `cancelled`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ActionStatus {
+    pub action_id: String,
+    pub proposal_id: String,
+    pub state: String,
+    /// Why it was cancelled or failed, or why its outcome is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The executor's safe result, on success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    /// A revocation arrived after the claim, so the effect may still have happened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revoke_requested: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct OutputDelta {
     pub output_id: String,
@@ -523,6 +583,8 @@ pub enum InvalidationReason {
     Superseded,
     /// The user spoke over live output on an audio track.
     BargeIn,
+    /// The client's transport was lost (resident detach); nobody was listening.
+    Detached,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -531,6 +593,9 @@ pub struct RuntimeSnapshot {
     pub context_version: u64,
     pub output_generation: u64,
     pub tasks: Vec<TaskStatus>,
+    /// Latest status of each action this session proposed (with `action.proposal`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ActionStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -563,6 +628,9 @@ pub enum ErrorCode {
     InvalidPlaybackAck,
     /// A `track.open` or binary media frame was refused (feature, codec, format or ID).
     InvalidTrack,
+    /// An `action.decide` was not negotiated, or its decision was malformed, unsigned by a
+    /// known key, expired, or does not bind to a pending proposal.
+    InvalidDecision,
     Internal,
 }
 

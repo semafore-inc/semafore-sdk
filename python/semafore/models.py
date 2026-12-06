@@ -1,21 +1,41 @@
-"""Model providers. Each wraps a streaming model implemented in the Rust runtime."""
+"""Model providers: streaming models implemented in the Rust runtime, or in Python.
+
+Rust: OpenAI-compatible chat and speech, OpenAI Realtime, Gemini Live, vLLM-Omni and fakes.
+Python (long tail, optional extras): :func:`anthropic`, :func:`deepgram`, :func:`elevenlabs`,
+:func:`cartesia`, or your own provider through :func:`from_provider`.
+"""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import _native
+from . import provider as _provider
+from .provider import ChatProvider, SpeechProvider, Transcriber
+
+if TYPE_CHECKING:
+    from .providers.anthropic import Anthropic
+    from .providers.deepgram import Deepgram
 
 __all__ = [
+    "ChatProvider",
     "Model",
     "Realtime",
     "Speech",
+    "SpeechProvider",
+    "Transcriber",
+    "anthropic",
+    "cartesia",
+    "deepgram",
     "echo",
+    "elevenlabs",
     "fake",
     "fake_realtime",
     "fake_speech",
+    "from_provider",
     "gemini_live",
     "openai_compatible",
     "openai_realtime",
@@ -59,9 +79,45 @@ class Model:
             messages.insert(0, {"role": "system", "content": system})
         return await self._native.complete(json.dumps(messages), max_tokens)
 
+    def _bind(self, loop: asyncio.AbstractEventLoop) -> _native.Model:
+        """The native model for an agent running on ``loop``."""
+        return self._native
+
     def __repr__(self) -> str:
         """Shows the model name."""
         return f"Model({self.name!r})"
+
+
+class PythonModel(Model):
+    """A chat model written in Python (:class:`ChatProvider`)."""
+
+    def __init__(self, provider: ChatProvider) -> None:
+        """Wraps a Python provider; it runs on the agent's loop."""
+        self.provider = provider
+
+    @property
+    def name(self) -> str:
+        """The provider's model name."""
+        return self.provider.name
+
+    async def complete(
+        self,
+        prompt: str | Iterable[Mapping[str, Any]],
+        *,
+        system: str | None = None,
+        max_tokens: int | None = None,
+    ) -> str:
+        """Returns the provider's full reply; cancelling the awaiting task stops it."""
+        if isinstance(prompt, str):
+            messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
+        else:
+            messages = [dict(m) for m in prompt]
+        if system:
+            messages.insert(0, {"role": "system", "content": system})
+        return await _provider.complete(self.provider, messages, max_tokens)
+
+    def _bind(self, loop: asyncio.AbstractEventLoop) -> _native.Model:
+        return _provider.bind_chat(self.provider, loop)
 
 
 def openai_compatible(
@@ -102,9 +158,36 @@ class Speech:
         """Rate of the mono 16-bit audio the model produces."""
         return self._native.sample_rate
 
+    def _bind(self, loop: asyncio.AbstractEventLoop) -> _native.Speech:
+        """The native speech model for an agent running on ``loop``."""
+        return self._native
+
     def __repr__(self) -> str:
         """Shows the model name and rate."""
         return f"Speech({self.name!r}, {self.sample_rate} Hz)"
+
+
+class PythonSpeech(Speech):
+    """A speech model written in Python (:class:`SpeechProvider`)."""
+
+    def __init__(self, provider: SpeechProvider) -> None:
+        """Wraps a Python provider; it runs on the agent's loop."""
+        if not 8_000 <= provider.sample_rate <= 48_000:
+            raise ValueError("sample_rate must be 8000 to 48000 Hz")
+        self.provider = provider
+
+    @property
+    def name(self) -> str:
+        """The provider's model name."""
+        return self.provider.name
+
+    @property
+    def sample_rate(self) -> int:
+        """Rate of the mono 16-bit audio the provider produces."""
+        return self.provider.sample_rate
+
+    def _bind(self, loop: asyncio.AbstractEventLoop) -> _native.Speech:
+        return _provider.bind_speech(self.provider, loop)
 
 
 def openai_speech(
@@ -284,3 +367,114 @@ def fake(
 def echo(delay_ms: int = 0) -> Model:
     """Echoes the user word by word, ``delay_ms`` apart."""
     return fake([[{"kind": "echo", "delay_ms": delay_ms}]])
+
+
+def from_provider(provider: ChatProvider | SpeechProvider) -> Model | Speech:
+    """A model the agent can use, from a provider written in Python.
+
+    A :class:`ChatProvider` becomes a :class:`Model` (``Agent(model)``, ``slow``, ``models``),
+    a :class:`SpeechProvider` a :class:`Speech` (``Agent(speech=...)``). Transcribers need no
+    wrapping: pass them to ``Agent(transcriber=...)``.
+    """
+    if isinstance(provider, ChatProvider):
+        return PythonModel(provider)
+    if isinstance(provider, SpeechProvider):
+        return PythonSpeech(provider)
+    raise TypeError("expected a ChatProvider or SpeechProvider")
+
+
+def anthropic(
+    model: str = "claude-opus-5-5",
+    *,
+    effort: str | None = "low",
+    max_tokens: int = 16_000,
+    fallbacks: bool = True,
+    vision: bool = True,
+    api_key_env: str = "ANTHROPIC_API_KEY",
+    base_url: str | None = None,
+) -> Model:
+    """Claude through the Anthropic Messages API (needs ``pip install 'semafore[anthropic]'``).
+
+    Streams text and tool calls. ``effort`` (``low`` to ``max``, or ``None`` for the model's
+    default) trades depth for latency; ``low`` suits spoken replies. With ``fallbacks`` a
+    reply the model declines is retried on the server's fallback model in the same call.
+    The key is read from ``api_key_env`` on each request and is never stored or printed.
+    """
+    from .providers.anthropic import Anthropic
+
+    provider: Anthropic = Anthropic(
+        model,
+        effort=effort,
+        max_tokens=max_tokens,
+        fallbacks=fallbacks,
+        vision=vision,
+        api_key_env=api_key_env,
+        base_url=base_url,
+    )
+    return PythonModel(provider)
+
+
+def deepgram(
+    model: str = "nova-3",
+    *,
+    language: str | None = "en",
+    api_key_env: str = "DEEPGRAM_API_KEY",
+    base_url: str = "https://api.deepgram.com",
+) -> Deepgram:
+    """Deepgram speech to text for ``Agent(transcriber=...)`` (``semafore[providers]``).
+
+    Each detected utterance is sent once, whole, to the pre-recorded endpoint: the runtime
+    has already decided where the turn ends, so streaming recognition would add nothing.
+    """
+    from .providers.deepgram import Deepgram
+
+    return Deepgram(model, language=language, api_key_env=api_key_env, base_url=base_url)
+
+
+def elevenlabs(
+    voice: str,
+    model: str = "eleven_flash_v2_5",
+    *,
+    sample_rate: int = 24_000,
+    api_key_env: str = "ELEVENLABS_API_KEY",
+    base_url: str = "https://api.elevenlabs.io",
+) -> Speech:
+    """ElevenLabs streaming speech as raw PCM (``semafore[providers]``).
+
+    ``voice`` is a voice ID; the session's voice, when set, overrides it.
+    ``sample_rate`` is one of 16000, 22050, 24000 or 44100 (44.1 kHz needs a Pro plan).
+    """
+    from .providers.elevenlabs import ElevenLabs
+
+    return PythonSpeech(
+        ElevenLabs(
+            voice, model, sample_rate=sample_rate, api_key_env=api_key_env, base_url=base_url
+        )
+    )
+
+
+def cartesia(
+    voice: str,
+    model: str = "sonic-3.6",
+    *,
+    sample_rate: int = 24_000,
+    language: str | None = "en",
+    api_key_env: str = "CARTESIA_API_KEY",
+    base_url: str = "https://api.cartesia.ai",
+) -> Speech:
+    """Cartesia Sonic streaming speech as raw PCM (``semafore[providers]``).
+
+    ``voice`` is a voice ID; the session's voice, when set, overrides it.
+    """
+    from .providers.cartesia import Cartesia
+
+    return PythonSpeech(
+        Cartesia(
+            voice,
+            model,
+            sample_rate=sample_rate,
+            language=language,
+            api_key_env=api_key_env,
+            base_url=base_url,
+        )
+    )

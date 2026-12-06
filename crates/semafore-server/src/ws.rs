@@ -6,25 +6,24 @@
 //! attachment epoch come from them. Without them (local `semafore dev`), the runtime makes its
 //! own session ID and uses epoch 1.
 
-use crate::audio::MediaPacket;
-use crate::driver::{SessionExit, SessionModels, SessionOptions, start_session_with_models};
+use crate::driver::SessionOptions;
 use crate::hooks::AgentHooks;
-use crate::images::ImagePacket;
+use crate::link::{Inbound, LinkRx, LinkTx, run_link};
+use crate::resident::{RESIDENT_CONTROL_PATH, RESIDENT_GRACE, ResidentCommand, Residents};
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use semafore_core::protocol::binary;
 use semafore_core::protocol::{
-    AudioCodec, AudioOutputFormat, ClientFrame, ErrorCode, FEATURE_AUDIO_INPUT, FEATURE_AUDIO_OPUS,
-    FEATURE_AUDIO_OUTPUT, FEATURE_PLAYBACK_ACK, FEATURE_VIDEO_INPUT, HelloFrame, HelloMessage,
-    OPUS_SAMPLE_RATES, PROTOCOL_VERSION, RetryScope, RuntimeError, ServerFrame, ServerMessage,
-    Supported, negotiate,
+    AudioCodec, AudioOutputFormat, FEATURE_ACTION_PROPOSAL, FEATURE_AUDIO_INPUT,
+    FEATURE_AUDIO_OPUS, FEATURE_AUDIO_OUTPUT, FEATURE_PLAYBACK_ACK, FEATURE_RESIDENT_REATTACH,
+    FEATURE_VIDEO_INPUT, OPUS_SAMPLE_RATES, PROTOCOL_VERSION, Supported,
 };
-use semafore_core::reducer::{Event, SessionConfig};
+use semafore_core::reducer::SessionConfig;
 use semafore_models::{ChatModel, RealtimeModel, SpeechModel};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,9 +33,6 @@ use tokio_util::sync::CancellationToken;
 
 pub const RESIDENT_SESSION_HEADER: &str = "x-semaphore-resident-session";
 pub const RESIDENT_EPOCH_HEADER: &str = "x-semaphore-resident-attachment";
-
-/// WebSocket close code for policy violations (RFC 6455).
-const CLOSE_POLICY: u16 = 1008;
 
 /// `binary_id` of the runtime's output audio frames.
 pub const OUTPUT_AUDIO_BINARY_ID: u16 = 1;
@@ -55,6 +51,10 @@ pub struct Runtime {
     pub hello_timeout: Duration,
     /// Applied to every session; `config` fields set by the transport are overwritten.
     pub options: SessionOptions,
+    pub(crate) residents: Arc<Residents>,
+    /// The WebRTC transport, when configured ([`Runtime::with_webrtc`]).
+    #[cfg(feature = "webrtc")]
+    pub(crate) webrtc: Option<crate::webrtc::WebRtc>,
 }
 
 impl Runtime {
@@ -77,13 +77,31 @@ impl Runtime {
                         FEATURE_AUDIO_INPUT.to_owned(),
                         FEATURE_AUDIO_OPUS.to_owned(),
                         FEATURE_VIDEO_INPUT.to_owned(),
+                        FEATURE_RESIDENT_REATTACH.to_owned(),
                     ])
                     .collect(),
             },
             revision: None,
             hello_timeout: Duration::from_secs(5),
             options,
+            residents: Residents::new(RESIDENT_GRACE),
+            #[cfg(feature = "webrtc")]
+            webrtc: None,
         }
+    }
+
+    /// How long a resident session whose transport was lost is held for reattach
+    /// (default [`RESIDENT_GRACE`], 30 s, the gateway's bound).
+    pub fn with_resident_grace(mut self, grace: Duration) -> Self {
+        self.residents = Residents::new(grace);
+        self
+    }
+
+    /// Serves WebRTC attachments through `webrtc` on [`crate::webrtc::SIGNAL_PATH`].
+    #[cfg(feature = "webrtc")]
+    pub fn with_webrtc(mut self, webrtc: crate::webrtc::WebRtc) -> Self {
+        self.webrtc = Some(webrtc);
+        self
     }
 
     /// Speaks replies with `speech` and offers `audio.output`.
@@ -97,6 +115,23 @@ impl Runtime {
     pub fn with_realtime(mut self, realtime: Arc<dyn RealtimeModel>) -> Self {
         self.realtime = Some(realtime);
         self.offer_audio_output()
+    }
+
+    /// Lets the agent's declared actions ([`AgentHooks::actions`]) be proposed, confirmed and
+    /// executed durably, and offers `action.proposal`.
+    pub fn with_actions(mut self, actions: crate::Actions) -> Self {
+        self.options.actions = Some(Arc::new(actions));
+        if !self
+            .supported
+            .features
+            .iter()
+            .any(|f| f == FEATURE_ACTION_PROPOSAL)
+        {
+            self.supported
+                .features
+                .push(FEATURE_ACTION_PROPOSAL.to_owned());
+        }
+        self
     }
 
     fn offer_audio_output(mut self) -> Self {
@@ -116,7 +151,7 @@ impl Runtime {
     /// The output format a session announces when it negotiated `audio.output`: Opus when the
     /// client also negotiated `audio.opus` (at the model's rate, or 48 kHz when Opus cannot run
     /// at it), PCM at the model's rate otherwise.
-    fn audio_output(&self, features: &[String]) -> Option<AudioOutputFormat> {
+    pub(crate) fn audio_output(&self, features: &[String]) -> Option<AudioOutputFormat> {
         let rate = match (&self.realtime, &self.speech) {
             (Some(rt), _) => rt.format().output_rate,
             (None, Some(speech)) => speech.format().sample_rate,
@@ -147,10 +182,16 @@ impl Runtime {
 
 /// The HTTP router: `/health` and a WebSocket upgrade on every other path.
 pub fn router(runtime: Arc<Runtime>) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/health", get(|| async { "ok" }))
-        .fallback(upgrade)
-        .with_state(runtime)
+        .route(RESIDENT_CONTROL_PATH, post(resident_control));
+    #[cfg(feature = "webrtc")]
+    let router = if runtime.webrtc.is_some() {
+        router.route(crate::webrtc::SIGNAL_PATH, get(crate::webrtc::signal))
+    } else {
+        router
+    };
+    router.fallback(upgrade).with_state(runtime)
 }
 
 /// Serves until `shutdown` fires.
@@ -164,22 +205,50 @@ pub async fn serve(
         .await
 }
 
+/// `POST /_semaphore/resident/v1`: applies a lifecycle command and echoes it (ADR-077).
+/// Reachable only through worker ingress on Semafore; a local runtime binds loopback.
+async fn resident_control(State(rt): State<Arc<Runtime>>, body: axum::body::Bytes) -> Response {
+    use axum::response::IntoResponse;
+    if body.len() > 1024 {
+        return (
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "command too large",
+        )
+            .into_response();
+    }
+    let Ok(cmd) = serde_json::from_slice::<ResidentCommand>(&body) else {
+        return (axum::http::StatusCode::BAD_REQUEST, "invalid command").into_response();
+    };
+    match rt.residents.control(&cmd).await {
+        Ok(()) => {
+            tracing::info!(session_id = %cmd.session_id, epoch = cmd.attachment_epoch, action = %cmd.action, "resident command applied");
+            axum::Json(cmd).into_response()
+        }
+        Err((status, reason)) => {
+            tracing::info!(session_id = %cmd.session_id, action = %cmd.action, reason, "resident command refused");
+            (status, reason).into_response()
+        }
+    }
+}
+
 async fn upgrade(
     State(rt): State<Arc<Runtime>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let session_id = headers
+    let named = headers
         .get(RESIDENT_SESSION_HEADER)
         .and_then(|v| v.to_str().ok())
-        .filter(|s| valid_session_id(s))
-        .map_or_else(new_session_id, str::to_owned);
-    let epoch = headers
+        .filter(|s| valid_session_id(s));
+    let given_epoch = headers
         .get(RESIDENT_EPOCH_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
-        .filter(|e| *e >= 1)
-        .unwrap_or(1);
+        .filter(|e| *e >= 1);
+    // Both headers name a gateway attachment, which may be a resident session.
+    let resident = named.is_some() && given_epoch.is_some();
+    let session_id = named.map_or_else(new_session_id, str::to_owned);
+    let epoch = given_epoch.unwrap_or(1);
     // Allow somewhat more than the advertised limits so an oversized frame gets a typed error
     // instead of a protocol-level close.
     let limits = &rt.options.config.limits;
@@ -187,17 +256,17 @@ async fn upgrade(
         .max(limits.max_image_bytes as usize + limits.max_image_bytes as usize / 4);
     ws.max_message_size(largest)
         .max_frame_size(largest)
-        .on_upgrade(move |socket| run_socket(rt, socket, session_id, epoch))
+        .on_upgrade(move |socket| run_socket(rt, socket, session_id, epoch, resident))
 }
 
-fn valid_session_id(s: &str) -> bool {
+pub(crate) fn valid_session_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn new_session_id() -> String {
+pub(crate) fn new_session_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -206,171 +275,45 @@ fn new_session_id() -> String {
     format!("sess_{:x}{:04x}", nanos & 0xffff_ffff_ffff, n & 0xffff)
 }
 
-async fn run_socket(rt: Arc<Runtime>, socket: WebSocket, session_id: String, epoch: u64) {
-    let (mut sink, mut stream) = socket.split();
-    let refuse = |err: RuntimeError| {
-        let frame = ServerFrame {
-            v: PROTOCOL_VERSION.to_owned(),
-            session_id: session_id.clone(),
-            attachment_epoch: epoch,
-            server_seq: 1,
-            reply_to: None,
-            body: ServerMessage::RuntimeError(err),
-        };
-        serde_json::to_string(&frame).unwrap_or_default()
-    };
-
-    let first = tokio::time::timeout(rt.hello_timeout, stream.next()).await;
-    let hello = match first {
-        Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<HelloFrame>(text.as_str()).ok(),
-        _ => None,
-    };
-    let Some(HelloFrame {
-        body: HelloMessage::RuntimeHello(hello),
-        ..
-    }) = hello
-    else {
-        let msg = refuse(RuntimeError {
-            code: ErrorCode::InvalidFrame,
-            message: "the first frame must be runtime.hello".into(),
-            retry: RetryScope::NewSession,
-        });
-        let _ = sink.send(Message::Text(msg.into())).await;
-        let _ = sink.send(close(CLOSE_POLICY, "hello_required")).await;
-        return;
-    };
-    let negotiated = match negotiate(&hello, &rt.supported) {
-        Ok(n) => n,
-        Err(err) => {
-            let _ = sink.send(Message::Text(refuse(err).into())).await;
-            let _ = sink.send(close(CLOSE_POLICY, "negotiation_refused")).await;
-            return;
-        }
-    };
-
-    let mut opts = rt.options.clone();
-    opts.config.session_id = session_id.clone();
-    opts.config.attachment_epoch = epoch;
-    opts.config.version = negotiated.version;
-    opts.config.audio_output = rt.audio_output(&negotiated.features);
-    opts.config.features = negotiated.features;
-    opts.config.revision = rt.revision.clone();
-    let limit = opts.config.limits.max_control_frame_bytes as usize;
-    let has = |name: &str| opts.config.features.iter().any(|f| f == name);
-    let audio = has(FEATURE_AUDIO_INPUT);
-    let video = has(FEATURE_VIDEO_INPUT);
-    let image_limit = opts.config.limits.max_image_bytes as usize;
-    let models = SessionModels {
-        chat: rt.model.clone(),
-        speech: rt.speech.clone(),
-        realtime: rt.realtime.clone(),
-    };
-    let mut session = start_session_with_models(opts, models, rt.hooks.clone());
-    tracing::info!(session_id, epoch, "session attached");
-
-    loop {
-        tokio::select! {
-            msg = stream.next() => {
-                let event = match msg {
-                    Some(Ok(Message::Text(text))) if text.len() > limit => Event::Reject {
-                        code: ErrorCode::FrameTooLarge,
-                        message: format!("control frames are limited to {limit} bytes"),
-                    },
-                    Some(Ok(Message::Text(text))) => match serde_json::from_str::<ClientFrame>(text.as_str()) {
-                        Ok(frame) => Event::Client { frame },
-                        Err(e) => Event::Reject {
-                            code: ErrorCode::InvalidFrame,
-                            message: format!("invalid frame: {e}"),
-                        },
-                    },
-                    Some(Ok(Message::Binary(bytes)))
-                        if video && binary::kind(&bytes) == Some(binary::KIND_IMAGE) =>
-                    {
-                        match image_frame(&bytes, image_limit) {
-                            Ok(packet) => {
-                                // A full queue drops the still; the next one reports the gap.
-                                let _ = session.images.try_send(packet);
-                                continue;
-                            }
-                            Err((code, message)) => Event::Reject { code, message },
-                        }
-                    }
-                    Some(Ok(Message::Binary(bytes))) if audio => {
-                        match media_frame(&bytes, limit) {
-                            Ok(packet) => {
-                                // A full queue drops the frame; the track reports the gap.
-                                let _ = session.media.try_send(packet);
-                                continue;
-                            }
-                            Err((code, message)) => Event::Reject { code, message },
-                        }
-                    }
-                    Some(Ok(Message::Binary(_))) => Event::Reject {
-                        code: ErrorCode::InvalidFrame,
-                        message: "binary frames need the audio.input or video.input feature".into(),
-                    },
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                };
-                if session.events.send(event).await.is_err() {
-                    break;
-                }
-            }
-            frame = session.frames.recv() => {
-                let Some(frame) = frame else { break };
-                let Ok(text) = serde_json::to_string(&frame) else { continue };
-                if sink.send(Message::Text(text.into())).await.is_err() {
-                    break;
-                }
-            }
-            Some(audio) = session.media_out.recv() => {
-                if sink.send(Message::Binary(audio.into())).await.is_err() {
-                    break;
-                }
-            }
-        }
-    }
-    session.close();
-    let exit = (&mut session.task).await.unwrap_or(SessionExit::Closed);
-    if exit == SessionExit::ControlOverflow {
-        let _ = sink.send(close(CLOSE_POLICY, "control_overflow")).await;
-    }
-    tracing::info!(session_id, ?exit, "session ended");
+async fn run_socket(
+    rt: Arc<Runtime>,
+    socket: WebSocket,
+    session_id: String,
+    epoch: u64,
+    resident: bool,
+) {
+    let (sink, stream) = socket.split();
+    let (mut rx, mut tx) = (WsRx(stream), WsTx(sink));
+    let timeout = rt.hello_timeout;
+    run_link(&rt, &mut rx, &mut tx, session_id, epoch, resident, timeout).await;
 }
 
-/// Parses a binary media frame within the frame size limit.
-fn media_frame(bytes: &[u8], limit: usize) -> Result<MediaPacket, (ErrorCode, String)> {
-    if bytes.len() > limit {
-        return Err((
-            ErrorCode::FrameTooLarge,
-            format!("binary frames are limited to {limit} bytes"),
-        ));
+struct WsRx(SplitStream<WebSocket>);
+struct WsTx(SplitSink<WebSocket, Message>);
+
+impl LinkRx for WsRx {
+    async fn recv(&mut self) -> Inbound {
+        match self.0.next().await {
+            Some(Ok(Message::Text(text))) => Inbound::Text(text.as_str().to_owned()),
+            Some(Ok(Message::Binary(bytes))) => Inbound::Binary(bytes.to_vec()),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => Inbound::Skip,
+            Some(Ok(Message::Close(_)) | Err(_)) | None => Inbound::Closed,
+        }
     }
-    let frame = binary::decode(bytes)
-        .map_err(|e| (ErrorCode::InvalidTrack, format!("binary frame: {e}")))?;
-    Ok(MediaPacket {
-        binary_id: frame.binary_id,
-        seq: frame.seq,
-        payload: frame.payload.to_vec(),
-    })
 }
 
-/// Parses a camera still within the image size limit.
-fn image_frame(bytes: &[u8], limit: usize) -> Result<ImagePacket, (ErrorCode, String)> {
-    if bytes.len() > limit {
-        return Err((
-            ErrorCode::FrameTooLarge,
-            format!("image frames are limited to {limit} bytes"),
-        ));
+impl LinkTx for WsTx {
+    async fn send_text(&mut self, text: String) -> bool {
+        self.0.send(Message::Text(text.into())).await.is_ok()
     }
-    let frame = binary::decode_image(bytes)
-        .map_err(|e| (ErrorCode::InvalidTrack, format!("image frame: {e}")))?;
-    Ok(ImagePacket {
-        binary_id: frame.binary_id,
-        seq: frame.seq,
-        captured_at_ms: frame.captured_at_ms,
-        payload: frame.payload.to_vec(),
-    })
+
+    async fn send_audio(&mut self, frame: Vec<u8>) -> bool {
+        self.0.send(Message::Binary(frame.into())).await.is_ok()
+    }
+
+    async fn close(&mut self, code: u16, reason: &'static str) {
+        let _ = self.0.send(close(code, reason)).await;
+    }
 }
 
 fn close(code: u16, reason: &'static str) -> Message {

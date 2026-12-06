@@ -11,8 +11,10 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from . import _native
+from . import actions as _actions
 from ._schema import parameters_schema
 from .models import Model, Realtime, Speech
+from .provider import Transcriber
 from .vad import Vad
 
 __all__ = ["Agent", "Change", "Context", "Image", "Models", "TaskContext", "Utterance"]
@@ -42,6 +44,9 @@ class Utterance:
     def duration(self) -> float:
         """Seconds of detected speech."""
         return self.end - self.start
+
+
+TranscribeFn = Callable[["Context", Utterance], Awaitable[str | None]]
 
 
 @dataclass(frozen=True)
@@ -252,6 +257,8 @@ class Agent:
         speech: Speech | None = None,
         vad: Vad | None = None,
         realtime: Realtime | None = None,
+        transcriber: Transcriber | None = None,
+        action_store: _actions.ActionStore | None = None,
     ) -> None:
         """Creates an agent; register tools, handlers and tasks before running it.
 
@@ -263,6 +270,12 @@ class Agent:
         and speaks the reply, and ``model``, ``speech`` and any transcriber are not used for
         turns. Turn taking (speech detection, echo cancellation, barge-in) stays with the
         runtime.
+
+        ``transcriber`` turns utterances into text, for example ``sf.models.deepgram()``; it
+        is the same as registering a function with :meth:`transcriber`.
+
+        ``action_store`` records durable actions (see :meth:`action`); an agent with actions
+        needs one.
         """
         if realtime is not None and speech is not None:
             raise ValueError("give either speech or realtime: a realtime model speaks itself")
@@ -273,10 +286,14 @@ class Agent:
         self.vad = vad
         self.realtime = realtime
         self._tools: dict[str, _Tool] = {}
+        self._actions: dict[str, _actions.Action] = {}
+        self.action_store = action_store
         self._handlers: list[tuple[str, Handler]] = []
         self._tasks: dict[str, TaskFn] = {}
         self._transcriber: Callable[[Context, Utterance], Awaitable[str | None]] | None = None
         self._log = logging.getLogger(f"semafore.agent.{name}")
+        if transcriber is not None:
+            self.transcriber(transcriber)
 
     # ---- registration --------------------------------------------------------------------
 
@@ -290,13 +307,11 @@ class Agent:
     ) -> Any:
         """Registers a tool the model may call. Parameters come from type hints.
 
-        Only ``effect="read"`` tools exist so far; durable write actions with confirmation and
-        idempotency arrive in a later release.
+        Tools read; anything with an effect in the world is an :meth:`action`, which runs at
+        most once and only after authorization.
         """
         if effect != "read":
-            raise NotImplementedError(
-                "write tools need durable actions, which are not available yet"
-            )
+            raise TypeError("tools with effects are actions: use @agent.action")
 
         def register(f: Callable[..., Any]) -> Callable[..., Any]:
             takes_ctx = _takes_ctx(f)
@@ -307,8 +322,49 @@ class Agent:
                 takes_ctx=takes_ctx,
                 parameters=parameters_schema(f, 1 if takes_ctx else 0),
             )
+            if tool.name in self._actions:
+                raise ValueError(f"{tool.name!r} is already registered")
             self._tools[tool.name] = tool
             return f
+
+        return register(fn) if fn is not None else register
+
+    def action(
+        self,
+        fn: Callable[..., Awaitable[Any]] | None = None,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        policy: _actions.Policy = "confirm",
+        depends_on: tuple[str, ...] | list[str] = (),
+        idempotency_window: float | None = None,
+        schema_version: int = 1,
+    ) -> Any:
+        """Registers a durable action: an effect the model may propose but never runs itself.
+
+        The executor is ``async def (ctx: sf.actions.ActionContext, **arguments)``; its other
+        parameters become the argument schema (no extra fields allowed). Pass
+        ``ctx.effect_key`` to providers that deduplicate. ``policy`` is ``"confirm"`` (a decision
+        signed by your backend) or ``sf.actions.Permit("policy-v1")``. A newer version of any
+        ``depends_on`` key before the action is claimed cancels it. ``idempotency_window``
+        (seconds) declares that the provider applies a repeated request with the same key at
+        most once within that window, which allows retries after a lost reply.
+
+        Returns an :class:`~semafore.actions.Action`; register its readback with
+        ``@my_action.readback``.
+        """
+
+        def register(f: Callable[..., Awaitable[Any]]) -> _actions.Action:
+            return _actions.register(
+                self,
+                f,
+                name=name,
+                description=description,
+                policy=policy,
+                depends_on=depends_on,
+                idempotency_window=idempotency_window,
+                schema_version=schema_version,
+            )
 
         return register(fn) if fn is not None else register
 
@@ -326,15 +382,23 @@ class Agent:
 
         return register
 
-    def transcriber(
-        self, fn: Callable[[Context, Utterance], Awaitable[str | None]]
-    ) -> Callable[[Context, Utterance], Awaitable[str | None]]:
+    def transcriber(self, fn: TranscribeFn | Transcriber) -> Any:
         """Turns each detected utterance on an audio track into user text.
 
+        Takes an async function ``(ctx, utterance)`` (usable as a decorator) or a
+        :class:`~semafore.models.Transcriber` such as ``sf.models.deepgram()``.
         Returning text starts a user turn, exactly like a typed message; returning ``None``
         or blank text ignores the utterance. Without a transcriber, speech is still detected,
         reported (``input.speech``) and interrupts the agent, but never becomes a turn.
         """
+        if isinstance(fn, Transcriber):
+            service = fn
+
+            async def transcribe(ctx: Context, utterance: Utterance) -> str | None:
+                return await service.transcribe(utterance)
+
+            self.transcriber(transcribe)
+            return fn
         if not inspect.iscoroutinefunction(fn):
             raise TypeError("the transcriber must be an async function")
         if self._transcriber is not None:
@@ -357,8 +421,14 @@ class Agent:
     ) -> _native.AgentSpec:
         tools = json.dumps([t.spec() for t in self._tools.values()])
         watched = sorted({p for p, _ in self._handlers})
+        if self._actions and self.action_store is None:
+            raise ValueError(
+                "this agent declares actions: give it Agent(..., action_store=sf.ActionStore(...))"
+            )
+        actions = json.dumps([a.spec() for a in self._actions.values()])
+        store = self.action_store._native if self.action_store is not None else None
         return _native.AgentSpec(
-            self.models.fast._native,
+            self.models.fast._bind(loop),
             self,
             loop,
             self.instructions,
@@ -366,9 +436,11 @@ class Agent:
             watched,
             revision,
             self._transcriber is not None,
-            self.speech._native if self.speech is not None else None,
+            self.speech._bind(loop) if self.speech is not None else None,
             self.vad._native if self.vad is not None else None,
             self.realtime._native if self.realtime is not None else None,
+            actions,
+            store,
         )
 
     async def _transcribe(
@@ -405,6 +477,31 @@ class Agent:
             self._log.exception("tool %s failed", name)
             raise
         return json.dumps(result, default=str)
+
+    async def _execute_action(self, name: str, request_json: str, session: _native.Session) -> str:
+        action = self._actions.get(name)
+        if action is None:
+            return json.dumps({"kind": "rejected", "reason": f"unknown action {name!r}"})
+        request = json.loads(request_json)
+        ctx = _actions.ActionContext(Context(self, session), request)
+        outcome = await action.execute(ctx, request["arguments"])
+        if outcome["kind"] == "unknown":
+            self._log.warning("action %s (%s): %s", name, ctx.action_id, outcome["reason"])
+        return json.dumps(outcome)
+
+    async def _readback_action(self, name: str, effect_key: str, session: _native.Session) -> str:
+        action = self._actions.get(name)
+        if action is None:
+            return json.dumps({"kind": "unavailable"})
+        request = {
+            "action_id": "",
+            "tenant": self.action_store.tenant if self.action_store else "",
+            "schema_version": action.schema_version,
+            "effect_key": effect_key,
+            "attempt": 0,
+        }
+        ctx = _actions.ActionContext(Context(self, session), request)
+        return json.dumps(await action.read_back(ctx))
 
     async def _on_change(
         self,

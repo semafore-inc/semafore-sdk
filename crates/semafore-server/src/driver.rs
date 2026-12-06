@@ -5,6 +5,7 @@
 //! Model streams, tool calls, task runners and change handlers run as separate tokio tasks and
 //! report back through the inbox, so a slow handler never delays an interrupt.
 
+use crate::actions::{ActionHooks, Actions, SessionActions};
 use crate::audio::{AudioOptions, EchoTap, MediaPacket, RealtimeSink, TrackTask};
 use crate::duplex::{self, DuplexOptions, DuplexOutput};
 use crate::hooks::{AgentHooks, Change, SessionHandle, TaskRun, key_matches};
@@ -54,6 +55,8 @@ pub struct SessionOptions {
     pub speech: SpeechOptions,
     /// Replies from a realtime model.
     pub duplex: DuplexOptions,
+    /// Durable actions (with `action.proposal`); set by [`crate::Runtime::with_actions`].
+    pub actions: Option<Arc<Actions>>,
 }
 
 impl SessionOptions {
@@ -69,6 +72,7 @@ impl SessionOptions {
             audio: AudioOptions::default(),
             speech: SpeechOptions::default(),
             duplex: DuplexOptions::default(),
+            actions: None,
         }
     }
 }
@@ -176,6 +180,18 @@ pub fn start_session_with_models(
         context.clone(),
         images.clone(),
     );
+    // Actions are offered as tools through a wrapper, so every model path sees them.
+    let actions = opts
+        .actions
+        .clone()
+        .and_then(|a| SessionActions::new(a, hooks.clone(), handle.clone(), events_tx.clone()));
+    let hooks: Arc<dyn AgentHooks> = match &actions {
+        Some(a) => Arc::new(ActionHooks {
+            inner: hooks,
+            actions: a.clone(),
+        }),
+        None => hooks,
+    };
     let started = Instant::now();
     let reducer = SessionReducer::new(opts.config.clone(), 0);
     // Speak only with both a model and a negotiated format.
@@ -262,6 +278,7 @@ pub fn start_session_with_models(
         media_out: media_out_tx,
         playout,
         duplex,
+        actions,
         opts,
     };
     let task = tokio::spawn(driver.run(events_rx, media_rx, images_rx, rt_events));
@@ -347,6 +364,8 @@ struct Driver {
     playout: Option<Playout>,
     /// The realtime model, when it answers turns.
     duplex: Option<Duplex>,
+    /// Durable actions, when the runtime has a store and the agent declares actions.
+    actions: Option<Arc<SessionActions>>,
     tools: Vec<ToolSpec>,
     watched: Vec<String>,
     system_prompt: String,
@@ -391,6 +410,9 @@ impl Driver {
             exit = self.feed(event);
         }
         self.root.cancel();
+        if let Some(a) = &self.actions {
+            a.end();
+        }
         exit.unwrap_or(SessionExit::Closed)
     }
 
@@ -402,6 +424,9 @@ impl Driver {
         self.pending_images.clear();
         self.live
             .store(self.reducer.output_live(), Ordering::Release);
+        if let Some(a) = &self.actions {
+            a.set_generation(self.reducer.generation());
+        }
         exit
     }
 
@@ -563,6 +588,10 @@ impl Driver {
                         self.images().keep(image);
                     }
                 }
+                Effect::Decide { token } => match &self.actions {
+                    Some(a) => a.decide(token),
+                    None => tracing::warn!("action.decide without an action store"),
+                },
                 Effect::SendMedia(bytes) => match self.media_out.try_send(bytes.clone()) {
                     Ok(()) => {
                         if let Some(p) = self.playout.as_mut() {
@@ -663,6 +692,9 @@ impl Driver {
     }
 
     fn context_changed(&mut self, key: Key, version: u64, context_version: u64) {
+        if let Some(a) = &self.actions {
+            a.context_changed(&key, version);
+        }
         let value = self
             .reducer
             .context()

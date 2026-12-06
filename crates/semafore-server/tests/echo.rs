@@ -155,7 +155,9 @@ async fn call_with(echo: bool, user: Option<(u64, u64)>, seconds: u64, codec: Au
             let pcm: Vec<i16> = match codec {
                 AudioCodec::PcmS16le => f
                     .payload
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|b| i16::from_le_bytes([b[0], b[1]]))
                     .collect(),
                 AudioCodec::Opus if f.payload.is_empty() => Vec::new(),

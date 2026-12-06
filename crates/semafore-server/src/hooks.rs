@@ -82,6 +82,42 @@ pub trait AgentHooks: Send + Sync + 'static {
         Box::pin(async { Ok(None) })
     }
 
+    /// Durable actions the model may propose (Plan 29 D4). They are offered to the model as
+    /// tools, but calling one only writes a proposal; it runs through [`AgentHooks::execute_action`]
+    /// once authorized. Used only when the runtime has an action store
+    /// ([`crate::Runtime::with_actions`]).
+    fn actions(&self) -> Vec<crate::actions::ActionSpec> {
+        Vec::new()
+    }
+
+    /// Performs an authorized action's external effect. The request is immutable and carries
+    /// the durable effect key to pass to providers that deduplicate. Return
+    /// [`EffectError`](semafore_actions::EffectError) when the outcome is not known (reply
+    /// lost, timeout): the runtime then reads back or records `unknown`, never guesses.
+    fn execute_action(
+        &self,
+        request: semafore_actions::EffectRequest,
+        session: SessionHandle,
+    ) -> BoxFuture<Result<semafore_actions::EffectOutcome, semafore_actions::EffectError>> {
+        let _ = session;
+        Box::pin(async move {
+            Ok(semafore_actions::EffectOutcome::Rejected {
+                reason: format!("no executor for action `{}`", request.name),
+            })
+        })
+    }
+
+    /// Reads the provider's own record of an effect, by effect key, to settle a lost reply.
+    fn readback_action(
+        &self,
+        name: String,
+        effect_key: String,
+        session: SessionHandle,
+    ) -> BoxFuture<semafore_actions::Readback> {
+        let _ = (name, effect_key, session);
+        Box::pin(async { semafore_actions::Readback::Unavailable })
+    }
+
     /// Runs a spawned task. The outcome is fenced by the reducer on the task's dependencies.
     fn run_task(&self, task: TaskRun, session: SessionHandle) -> BoxFuture<TaskOutcome> {
         let _ = session;

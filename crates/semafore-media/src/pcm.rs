@@ -64,14 +64,16 @@ impl AudioFrame {
     pub fn decode_s16le(format: AudioFormat, bytes: &[u8]) -> Result<Self, PcmError> {
         format.validate()?;
         let frame_bytes = 2 * usize::from(format.channels);
-        if bytes.len() % frame_bytes != 0 {
+        if !bytes.len().is_multiple_of(frame_bytes) {
             return Err(PcmError::Misaligned {
                 len: bytes.len(),
                 channels: format.channels,
             });
         }
         let samples: Vec<i16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect();
         Ok(Self {

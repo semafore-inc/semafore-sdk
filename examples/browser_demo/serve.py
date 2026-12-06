@@ -11,6 +11,17 @@ cancellation, barge-in, camera stills, spoken replies and playback acknowledgeme
 
 Then open the printed URL in Chrome or Safari and allow the microphone and camera. Localhost
 counts as a secure origin, so no certificate is needed. Stop with Ctrl-C.
+
+``--live`` serves the same page on real providers instead (every turn is a paid call). The key
+variables must be set in this process's environment; the demo checks only that they are set:
+
+    --live                                  Claude + Deepgram + OpenAI speech (the default)
+    --live --speech elevenlabs --voice ID   ... with ElevenLabs (or cartesia) speech
+    --live --chat openai --chat-model M     ... with an OpenAI vision chat model
+    --live --mode openai-realtime           OpenAI Realtime, hearing and seeing directly
+    --live --mode gemini-live               Gemini Live, hearing and seeing directly
+
+Set SEMAFORE_SILERO_MODEL (``make sdk-models``) to detect speech with Silero rather than energy.
 """
 
 from __future__ import annotations
@@ -21,38 +32,11 @@ import http.server
 import threading
 from pathlib import Path
 
-import semafore as sf
+from agents import CHATS, MODES, SPEECHES, LiveChoice, live_agent, offline_agent
 from semafore.testing import serve_in_thread
 
 SDK = Path(__file__).resolve().parents[2]
 PAGE = "examples/browser_demo/index.html"
-
-LONG_REPLY = (
-    " Here is a long answer so you can talk over it. It keeps going for a while, sentence"
-    " after sentence. Each sentence is spoken as its own chunk. When you speak, the runtime"
-    " should stop me within a few hundred milliseconds. Then it keeps only what you heard."
-    " If you stay quiet, I simply finish. That is the whole demo."
-)
-
-
-def offline_agent() -> sf.Agent:
-    """Scripted vision model, tone speech and a length-only transcriber."""
-    model = sf.models.fake(
-        [[{"kind": "images"}, {"kind": "text", "text": LONG_REPLY, "delay_ms": 20}]],
-        vision=True,
-    )
-    agent = sf.Agent(
-        "browser-demo",
-        model,
-        instructions="Describe what the camera shows and answer briefly.",
-        speech=sf.models.fake_speech(sample_rate=24_000, ms_per_char=45),
-    )
-
-    @agent.transcriber
-    async def transcribe(ctx: sf.Context, utterance: sf.Utterance) -> str | None:
-        return f"(you spoke for {utterance.duration:.1f} s)"
-
-    return agent
 
 
 def serve_page(port: int) -> http.server.ThreadingHTTPServer:
@@ -68,12 +52,26 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--agent-port", type=int, default=8765)
     parser.add_argument("--page-port", type=int, default=8770)
+    parser.add_argument("--live", action="store_true", help="use real providers (paid)")
+    parser.add_argument("--mode", choices=MODES, default="cascade")
+    parser.add_argument("--chat", choices=CHATS, default="anthropic")
+    parser.add_argument("--chat-model")
+    parser.add_argument("--speech", choices=SPEECHES, default="openai")
+    parser.add_argument("--voice")
     args = parser.parse_args()
+    try:
+        agent = (
+            live_agent(LiveChoice(args.mode, args.chat, args.chat_model, args.speech, args.voice))
+            if args.live
+            else offline_agent()
+        )
+    except (ValueError, RuntimeError) as e:
+        raise SystemExit(str(e)) from None
     if not (SDK / "typescript/client/dist/index.js").exists():
         raise SystemExit("build the client first: (cd typescript/client && npm run build)")
     page = serve_page(args.page_port)
     try:
-        with serve_in_thread(offline_agent(), port=args.agent_port) as url:
+        with serve_in_thread(agent, port=args.agent_port) as url:
             agent_url = url.replace("http://", "ws://")
             print(f"open http://localhost:{args.page_port}/{PAGE}?agent={agent_url}", flush=True)
             threading.Event().wait()

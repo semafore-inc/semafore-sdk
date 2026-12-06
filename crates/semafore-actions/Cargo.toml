@@ -1,0 +1,39 @@
+[package]
+name = "semafore-actions"
+description = "Semafore Runtime durable actions (Plan 29 D4): proposals, signed decisions, atomic claims and reconciliation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+# Signing decisions: for customer backends written in Rust, tests and the Python helper.
+# The runtime itself only verifies.
+sign = []
+# The PostgreSQL store for Semafore-hosted runtimes.
+postgres = ["dep:postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:rustls-native-certs"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "fallible_uint"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+sha2 = "0.11"
+base64 = "0.23"
+postgres = { version = "0.19", optional = true }
+tokio-postgres-rustls = { version = "0.14", default-features = false, optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+
+[dev-dependencies]
+# The integration tests sign decisions as a backend would.
+semafore-actions = { path = ".", features = ["sign"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize", "rand_core"] }
+tokio = { workspace = true, features = ["test-util"] }
+proptest.workspace = true
+
+[lints]
+workspace = true

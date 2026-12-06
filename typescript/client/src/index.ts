@@ -49,6 +49,9 @@ export {
 } from "./opus.ts";
 export { type AckSink, type AudioSink, type PlayerOptions, ReplyPlayer, webAudioSink } from "./player.ts";
 export {
+  type ActionProposed,
+  type ActionState,
+  type ActionStatus,
   type AudioCodec,
   type AudioOutputFormat,
   decodeOutputAudio,

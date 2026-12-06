@@ -14,6 +14,8 @@ export const Feature = {
   audioOutput: "audio.output",
   audioOpus: "audio.opus",
   videoInput: "video.input",
+  actionProposal: "action.proposal",
+  residentReattach: "resident.reattach",
 } as const;
 
 export type AudioCodec = "pcm_s16le" | "opus";
@@ -80,6 +82,43 @@ export interface InputSpeech {
   end_us?: number;
 }
 
+/**
+ * A durable action the agent proposed (`action.proposal`). Nothing has run: show it to the
+ * user, have your backend sign a decision bound to `proposal_id` and `argument_digest`, and
+ * relay the token with `AgentConnection.decide`.
+ */
+export interface ActionProposed {
+  proposal_id: string;
+  action_id: string;
+  name: string;
+  schema_version: number;
+  arguments: unknown;
+  argument_digest: string;
+  policy: string;
+  generation: number;
+  expires_at_ms: number;
+}
+
+/** Where an action stands; `unknown` means the outcome is being reconciled, not failed. */
+export type ActionState =
+  | "proposed"
+  | "awaiting_confirmation"
+  | "authorized"
+  | "executing"
+  | "succeeded"
+  | "failed"
+  | "unknown"
+  | "cancelled";
+
+export interface ActionStatus {
+  action_id: string;
+  proposal_id: string;
+  state: ActionState;
+  reason?: string;
+  result?: unknown;
+  revoke_requested?: boolean;
+}
+
 /** A JSON frame from the runtime. Unknown types pass through untyped. */
 export type ServerFrame =
   | Envelope<"output.delta", OutputDelta>
@@ -89,6 +128,8 @@ export type ServerFrame =
   | Envelope<"input.speech", InputSpeech>
   | Envelope<"command.ack", Record<string, unknown>>
   | Envelope<"task.status", Record<string, unknown>>
+  | Envelope<"action.proposed", ActionProposed>
+  | Envelope<"action.status", ActionStatus>
   | Envelope<"observation.gap", Record<string, unknown>>
   | Envelope<"runtime.snapshot", Record<string, unknown>>;
 

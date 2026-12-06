@@ -248,7 +248,11 @@ impl EchoCanceller {
         self.stats.frames += 1;
 
         self.push_envelopes(&mic, &reference);
-        if self.stats.frames % self.cfg.estimate_every.max(1) as u64 == 0 {
+        if self
+            .stats
+            .frames
+            .is_multiple_of(self.cfg.estimate_every.max(1) as u64)
+        {
             self.estimate_delay();
         }
 

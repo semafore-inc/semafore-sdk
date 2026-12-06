@@ -190,9 +190,9 @@ impl PcmDecoder {
             out.push(i16::from_le_bytes([lo, hi]));
             rest = tail;
         }
-        let pairs = rest.chunks_exact(2);
-        self.carry = pairs.remainder().first().copied();
-        out.extend(pairs.map(|p| i16::from_le_bytes([p[0], p[1]])));
+        let (pairs, odd) = rest.as_chunks::<2>();
+        self.carry = odd.first().copied();
+        out.extend(pairs.iter().map(|p| i16::from_le_bytes(*p)));
         out
     }
 

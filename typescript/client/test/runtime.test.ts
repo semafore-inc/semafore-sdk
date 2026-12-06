@@ -89,6 +89,23 @@ test("an unknown required feature is refused with a typed error", async () => {
   );
 });
 
+test("a forged action decision is refused on the wire", async () => {
+  const conn = await connectAgent(url, { optional: ["action.proposal"] });
+  try {
+    assert.ok(conn.features.includes("action.proposal"));
+    const id = conn.decide("sfd1.fixture.e30.AAAA");
+    assert.match(id, /^cmd_/);
+    await assert.rejects(
+      async () => {
+        for (;;) await next(conn);
+      },
+      (e: unknown) => e instanceof RuntimeRefused && e.code === "invalid_decision",
+    );
+  } finally {
+    conn.close();
+  }
+});
+
 test("a typed turn is answered in text and audio, and the reply is acknowledged as played", async () => {
   const conn = await connectAgent(url, AUDIO);
   try {

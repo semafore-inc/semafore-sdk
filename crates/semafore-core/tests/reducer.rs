@@ -396,8 +396,11 @@ fn observation_gap_and_duplicate_are_explicit() {
 }
 
 #[test]
-fn replay_is_explicitly_unavailable_with_snapshot() {
-    let mut r = reducer();
+fn replay_is_explicitly_unavailable_with_snapshot_when_nothing_is_retained() {
+    let mut cfg = SessionConfig::new("sess_1");
+    cfg.replay_events = 0;
+    let mut r = SessionReducer::new(cfg, 0);
+    r.welcome(0);
     let fx = r.handle(
         1,
         frame(
@@ -439,6 +442,8 @@ enum Op {
     Finish { task: u64, commit: bool },
     Scene,
     Tick { ms: u64 },
+    Detach,
+    Reattach,
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -451,12 +456,16 @@ fn op() -> impl Strategy<Value = Op> {
         (1u64..8, any::<bool>()).prop_map(|(task, commit)| Op::Finish { task, commit }),
         Just(Op::Scene),
         (0u64..50).prop_map(|ms| Op::Tick { ms }),
+        Just(Op::Detach),
+        Just(Op::Reattach),
     ]
 }
 
 proptest! {
-    /// Under any interleaving: no stale delta after invalidation, gap-free server_seq,
-    /// terminal tasks never change state, and the background bound holds.
+    /// Under any interleaving, detach and reattach included: no stale delta after
+    /// invalidation, gap-free server_seq, terminal tasks never change state, the background
+    /// bound holds, and while detached nothing is generated for the old output and only
+    /// detach-surviving tasks run.
     #[test]
     fn reducer_invariants(ops in prop::collection::vec(op(), 1..120)) {
         let mut cfg = SessionConfig::new("sess_1");
@@ -467,6 +476,7 @@ proptest! {
         let mut now = 0;
         let (mut user_seq, mut cam_seq, mut cmd) = (0, 0, 0);
         let mut output: Option<(String, u64)> = None;
+        let mut epoch = 1;
         for op in ops {
             now += 1;
             let event = match op {
@@ -491,6 +501,15 @@ proptest! {
                 } else { TaskOutcome::Done } },
                 Op::Scene => { cam_seq += 1; scene(cam_seq, "obj") }
                 Op::Tick { ms } => { now += ms; Event::Tick }
+                Op::Detach => Event::Detach,
+                Op::Reattach => {
+                    if r.is_detached() { epoch += 1; Event::Attach { epoch } } else { Event::Tick }
+                }
+            };
+            // Client frames come from the current attachment.
+            let event = match event {
+                Event::Client { mut frame } => { frame.attachment_epoch = epoch; Event::Client { frame } }
+                e => e,
             };
             let terminal_before: Vec<(u64, TaskState)> = r.tasks().filter(|t| t.state.is_terminal()).map(|t| (t.id, t.state)).collect();
             let fx = r.handle(now, event);
@@ -503,6 +522,11 @@ proptest! {
             }
             let running = r.tasks().filter(|t| t.lane == Lane::Background && t.state == TaskState::Running).count();
             prop_assert!(running <= 2);
+            if r.is_detached() {
+                prop_assert!(r.tasks().all(|t| t.survives == Survives::Detach
+                    || !matches!(t.state, TaskState::Queued | TaskState::Running)
+                    || t.origin_generation >= r.generation()));
+            }
         }
     }
 }

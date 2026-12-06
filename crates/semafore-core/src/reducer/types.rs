@@ -3,7 +3,9 @@
 use super::{AudioTrack, ImageTrack, SpeechSignal};
 use crate::context::{Dep, Key, Version};
 use crate::task::{Lane, Survives, TaskId};
-use semafore_protocol::{ClientFrame, ErrorCode, GapReason, ServerFrame};
+use semafore_protocol::{
+    ActionProposed, ActionStatus, ClientFrame, ErrorCode, GapReason, ServerFrame,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -131,6 +133,18 @@ pub enum Event {
         /// Image size in bytes.
         bytes: u64,
     },
+    /// The resident transport detached: fence output and cancel tasks that do not survive
+    /// detach. Reliable events keep accumulating for replay.
+    Detach,
+    /// A newer attachment of the same session took over (resident reattach): fences older
+    /// epochs and sends `runtime.welcome` for it.
+    Attach {
+        epoch: u64,
+    },
+    /// The model proposed a durable action and the store recorded it (`action.proposal`).
+    ActionProposed(ActionProposed),
+    /// A durable action changed state.
+    ActionStatus(ActionStatus),
     /// Media frames `from_seq..=to_seq` of a track never reached processing.
     MediaGap {
         track_id: String,
@@ -181,4 +195,7 @@ pub enum Effect {
     KeepImage { track_id: String, seq: u64 },
     /// Deliver a binary media frame to the client, best effort (output audio).
     SendMedia(Vec<u8>),
+    /// Verify a relayed backend decision and apply it to the action store
+    /// (`action.decide`). Its outcome returns as [`Event::ActionStatus`] or `runtime.error`.
+    Decide { token: String },
 }

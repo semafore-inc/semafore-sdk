@@ -7,7 +7,8 @@
 //! Every run also checks invariants that hold for any input:
 //! - no `output.delta` for a generation that was already invalidated or completed;
 //! - every `output.delta` belongs to the reducer's current generation when sent;
-//! - `server_seq` increases by exactly one per event.
+//! - `server_seq` increases by exactly one per event, except replayed events
+//!   (`runtime.replay`), which must repeat an earlier event exactly.
 
 use crate::reducer::{Effect, Event, SessionConfig, SessionReducer};
 use semafore_protocol::{ServerFrame, ServerMessage};
@@ -30,6 +31,8 @@ pub struct SessionOverrides {
     pub attachment_epoch: Option<u64>,
     pub max_background_tasks: Option<u32>,
     pub command_window_ttl_ms: Option<u64>,
+    /// Reliable events kept for `runtime.replay` (0 keeps none).
+    pub replay_events: Option<usize>,
     /// Negotiated features. Defaults to the runtime's base features.
     pub features: Option<Vec<String>>,
     /// Spoken-output format, used when `audio.output` is negotiated.
@@ -73,6 +76,7 @@ pub fn effect_kind(e: &Effect) -> &'static str {
         Effect::CloseImageTrack { .. } => "close_image_track",
         Effect::KeepImage { .. } => "keep_image",
         Effect::SendMedia(_) => "send_media",
+        Effect::Decide { .. } => "decide",
     }
 }
 
@@ -89,6 +93,9 @@ pub fn run_transcript(t: &Transcript) -> Result<Run, String> {
     }
     if let Some(n) = t.session.max_background_tasks {
         cfg.limits.max_background_tasks = n;
+    }
+    if let Some(n) = t.session.replay_events {
+        cfg.replay_events = n;
     }
     if let Some(ttl) = t.session.command_window_ttl_ms {
         cfg.command_window_ttl_ms = ttl;
@@ -187,6 +194,8 @@ pub struct InvariantChecker {
     last_media_seq: u32,
     /// Last `output.delta` chunk sent per generation.
     sent_chunks: std::collections::BTreeMap<u64, u64>,
+    /// Every event sent, by `server_seq`, to check replays against.
+    sent: std::collections::BTreeMap<u64, (Option<String>, ServerMessage)>,
 }
 
 impl InvariantChecker {
@@ -195,6 +204,16 @@ impl InvariantChecker {
             return self.observe_media(bytes, current_generation);
         }
         let Effect::Send(f) = e else { return Ok(()) };
+        if f.server_seq <= self.last_seq && f.server_seq > 0 {
+            let original = self.sent.get(&f.server_seq);
+            if original != Some(&(f.reply_to.clone(), f.body.clone())) {
+                return Err(format!(
+                    "replayed server_seq {} differs from the original",
+                    f.server_seq
+                ));
+            }
+            return Ok(());
+        }
         if f.server_seq != self.last_seq + 1 {
             return Err(format!(
                 "server_seq jumped from {} to {}",
@@ -202,6 +221,8 @@ impl InvariantChecker {
             ));
         }
         self.last_seq = f.server_seq;
+        self.sent
+            .insert(f.server_seq, (f.reply_to.clone(), f.body.clone()));
         match &f.body {
             ServerMessage::OutputDelta(d) => {
                 if self.closed.contains(&d.generation) {

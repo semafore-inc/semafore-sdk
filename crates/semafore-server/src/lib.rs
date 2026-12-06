@@ -2,17 +2,23 @@
 //!
 //! [`start_session`] runs one session's reducer and executes its effects: model streams, tool
 //! calls, tasks and change handlers. [`serve`] exposes sessions over WebSocket with
-//! `runtime.hello` negotiation. Agent behaviour plugs in through [`AgentHooks`], which the
+//! `runtime.hello` negotiation, and over WebRTC with the `webrtc` feature ([`webrtc`]). Agent behaviour plugs in through [`AgentHooks`], which the
 //! Python binding implements.
 
+mod actions;
 mod audio;
 mod driver;
 mod duplex;
 mod hooks;
 mod images;
+mod link;
+mod resident;
 mod speech;
+#[cfg(feature = "webrtc")]
+pub mod webrtc;
 mod ws;
 
+pub use actions::{ActionSpec, Actions, status_of};
 pub use audio::{AudioOptions, MediaPacket, Utterance, VadChoice};
 pub use driver::{
     Session, SessionExit, SessionModels, SessionOptions, start_session, start_session_with_models,
@@ -21,6 +27,7 @@ pub use driver::{
 pub use duplex::DuplexOptions;
 pub use hooks::{AgentHooks, Change, NoHooks, SessionError, SessionHandle, TaskRun, key_matches};
 pub use images::{Image, ImagePacket, ImageStore};
+pub use resident::{RESIDENT_CONTROL_PATH, RESIDENT_GRACE, ResidentCommand};
 pub use speech::SpeechOptions;
 pub use ws::{
     OUTPUT_AUDIO_BINARY_ID, RESIDENT_EPOCH_HEADER, RESIDENT_SESSION_HEADER, Runtime, router, serve,

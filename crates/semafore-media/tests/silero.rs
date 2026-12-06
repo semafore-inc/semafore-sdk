@@ -36,7 +36,9 @@ fn speech() -> Option<Vec<f32>> {
     let data = wav.windows(4).position(|w| w == b"data")? + 8;
     Some(
         wav[data..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
             .collect(),
     )
@@ -123,7 +125,7 @@ fn detectors_keep_separate_state_and_reset_cleanly() {
     let mut busy = model.detector();
     let mut other = model.detector();
     let mut interleaved = Vec::new();
-    for frame in audio.chunks_exact(SILERO_FRAME) {
+    for frame in audio.as_chunks::<SILERO_FRAME>().0 {
         other.speech_probability(&tone(0.032)[..SILERO_FRAME]);
         interleaved.push(busy.speech_probability(frame));
     }
@@ -131,7 +133,9 @@ fn detectors_keep_separate_state_and_reset_cleanly() {
     // After reset a detector scores the stream exactly as a new one does.
     busy.reset();
     let again: Vec<f32> = audio
-        .chunks_exact(SILERO_FRAME)
+        .as_chunks::<SILERO_FRAME>()
+        .0
+        .iter()
         .map(|f| busy.speech_probability(f))
         .collect();
     assert_eq!(again, first);

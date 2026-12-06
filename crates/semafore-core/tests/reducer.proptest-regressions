@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc dca1c0e059195daf8efe3427bd6a650ac9206d99f59e20ef995b1b7ec45c422f # shrinks to ops = [Detach, Spawn { survives: true }, UserText]

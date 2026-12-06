@@ -26,7 +26,16 @@ def main() -> None:
                 {"kind": "say", "text": "Opus reply here.", "ms_per_word": 60},
             ]
         ),
+        # A confirm action makes the runtime offer `action.proposal`; no test signs a decision,
+        # so the key is thrown away.
+        action_store=sf.ActionStore.in_memory(
+            decision_keys=sf.actions.key_config("fixture", sf.actions.generate_key())
+        ),
     )
+
+    @agent.action
+    async def book_table(ctx: sf.actions.ActionContext, table: int) -> None:
+        """Books a table (never runs here: nothing is ever confirmed)."""
 
     async def describe(ctx: sf.TaskContext) -> None:
         still = ctx.image("camera")

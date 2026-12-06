@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyCFunction, PyTuple};
 use semafore_core::reducer::TaskOutcome;
 use semafore_models::{BoxFuture, ToolCall, ToolSpec};
-use semafore_server::{AgentHooks, Change, SessionHandle, TaskRun, Utterance};
+use semafore_server::{ActionSpec, AgentHooks, Change, SessionHandle, TaskRun, Utterance};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
@@ -20,6 +20,8 @@ pub struct PyHooks {
     watched: Vec<String>,
     /// The agent registered `@agent.transcriber`.
     transcriber: bool,
+    /// Durable actions declared with `@agent.action`.
+    actions: Vec<ActionSpec>,
     /// Set only in `simulate`: Python is marked busy whenever work is posted to its loop.
     clock: Option<Arc<ClockShared>>,
 }
@@ -32,6 +34,7 @@ impl PyHooks {
         tools: Vec<ToolSpec>,
         watched: Vec<String>,
         transcriber: bool,
+        actions: Vec<ActionSpec>,
     ) -> Self {
         Self {
             agent: Arc::new(agent),
@@ -40,6 +43,7 @@ impl PyHooks {
             tools,
             watched,
             transcriber,
+            actions,
             clock: None,
         }
     }
@@ -53,40 +57,57 @@ impl PyHooks {
     }
 
     /// Runs `agent.<method>(*args)` on the agent's loop and returns its string result.
-    ///
-    /// The GIL is taken only on a blocking thread, never on a runtime worker. Dropping the
-    /// returned future cancels the Python task.
     fn call<A>(&self, method: &'static str, args: A) -> BoxFuture<Result<String, String>>
     where
         A: for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyTuple>> + Send + 'static,
     {
-        let agent = self.agent.clone();
-        let event_loop = self.event_loop.clone();
-        let clock = self.clock.clone();
-        Box::pin(async move {
-            let (tx, rx) = oneshot::channel::<Result<String, String>>();
-            let now = clock.as_ref().map(|c| c.elapsed_us());
-            let posted_clock = clock.clone();
-            let submitted = tokio::task::spawn_blocking(move || {
-                let posted = Python::attach(|py| submit(py, &agent, &event_loop, method, args, tx));
-                if let (Some(c), Some(now)) = (posted_clock, now) {
-                    c.mark_busy(now);
-                }
-                posted
-            })
-            .await;
-            let future = match submitted {
-                Ok(Ok(f)) => PendingCall(Some(Arc::new(f)), clock),
-                Ok(Err(e)) => return Err(e),
-                Err(e) => return Err(format!("could not reach Python: {e}")),
-            };
-            let result = rx
-                .await
-                .unwrap_or_else(|_| Err("the Python handler was dropped".into()));
-            future.finish();
-            result
-        })
+        call_on_loop(
+            self.agent.clone(),
+            self.event_loop.clone(),
+            self.clock.clone(),
+            method,
+            args,
+        )
     }
+}
+
+/// Runs `target.<method>(*args)` (a coroutine) on `event_loop` and returns its string result.
+///
+/// The GIL is taken only on a blocking thread, never on a runtime worker. Dropping the
+/// returned future cancels the Python task.
+pub(crate) fn call_on_loop<A>(
+    target: Arc<Py<PyAny>>,
+    event_loop: Arc<Py<PyAny>>,
+    clock: Option<Arc<ClockShared>>,
+    method: &'static str,
+    args: A,
+) -> BoxFuture<Result<String, String>>
+where
+    A: for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyTuple>> + Send + 'static,
+{
+    Box::pin(async move {
+        let (tx, rx) = oneshot::channel::<Result<String, String>>();
+        let now = clock.as_ref().map(|c| c.elapsed_us());
+        let posted_clock = clock.clone();
+        let submitted = tokio::task::spawn_blocking(move || {
+            let posted = Python::attach(|py| submit(py, &target, &event_loop, method, args, tx));
+            if let (Some(c), Some(now)) = (posted_clock, now) {
+                c.mark_busy(now);
+            }
+            posted
+        })
+        .await;
+        let future = match submitted {
+            Ok(Ok(f)) => PendingCall(Some(Arc::new(f)), clock),
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(format!("could not reach Python: {e}")),
+        };
+        let result = rx
+            .await
+            .unwrap_or_else(|_| Err("the Python handler was dropped".into()));
+        future.finish();
+        result
+    })
 }
 
 /// Submits the coroutine and wires its completion to `tx`. Returns the concurrent future.
@@ -172,6 +193,56 @@ impl AgentHooks for PyHooks {
 
     fn watched(&self) -> Vec<String> {
         self.watched.clone()
+    }
+
+    fn actions(&self) -> Vec<ActionSpec> {
+        self.actions.clone()
+    }
+
+    fn execute_action(
+        &self,
+        request: semafore_actions::EffectRequest,
+        handle: SessionHandle,
+    ) -> BoxFuture<Result<semafore_actions::EffectOutcome, semafore_actions::EffectError>> {
+        let body = serde_json::json!({
+            "action_id": request.action_id,
+            "tenant": request.tenant,
+            "schema_version": request.schema_version,
+            "arguments": request.arguments,
+            "effect_key": request.effect_key,
+            "attempt": request.attempt,
+        })
+        .to_string();
+        let fut = self.call("_execute_action", move |py| {
+            PyTuple::new(
+                py,
+                [
+                    request.name.into_pyobject(py)?.into_any(),
+                    body.into_pyobject(py)?.into_any(),
+                    session(py, handle)?.into_any(),
+                ],
+            )
+        });
+        Box::pin(async move { crate::actions::execute_outcome(fut.await) })
+    }
+
+    fn readback_action(
+        &self,
+        name: String,
+        effect_key: String,
+        handle: SessionHandle,
+    ) -> BoxFuture<semafore_actions::Readback> {
+        let fut = self.call("_readback_action", move |py| {
+            PyTuple::new(
+                py,
+                [
+                    name.into_pyobject(py)?.into_any(),
+                    effect_key.into_pyobject(py)?.into_any(),
+                    session(py, handle)?.into_any(),
+                ],
+            )
+        });
+        Box::pin(async move { crate::actions::readback_outcome(fut.await) })
     }
 
     fn call_tool(&self, call: ToolCall, handle: SessionHandle) -> BoxFuture<Result<Value, String>> {

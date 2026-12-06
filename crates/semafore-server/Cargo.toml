@@ -10,11 +10,14 @@ rust-version.workspace = true
 [features]
 # Silero VAD (`VadChoice::Silero`) through tract.
 silero = ["semafore-media/silero"]
+# WebRTC transport (ICE lite, DTLS, SCTP data channel, Opus RTP) through str0m.
+webrtc = ["dep:str0m"]
 
 [dependencies]
 semafore-core.workspace = true
 semafore-models.workspace = true
 semafore-media.workspace = true
+semafore-actions.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -23,10 +26,14 @@ tokio-util.workspace = true
 futures-util.workspace = true
 axum.workspace = true
 tracing.workspace = true
+str0m = { workspace = true, optional = true }
 
 [dev-dependencies]
+semafore-actions = { workspace = true, features = ["sign"] }
 tokio-tungstenite.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+# The WebRTC tests drive a real client peer.
+str0m.workspace = true
 
 [lints]
 workspace = true

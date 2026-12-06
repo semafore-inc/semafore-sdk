@@ -88,7 +88,7 @@ def test_tool_round_trip_with_context_and_schema():
 
 def test_write_tools_are_refused_until_durable_actions_exist():
     agent = sf.Agent("x", sf.models.echo())
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(TypeError, match="agent.action"):
         agent.tool(effect="write")
 
 
@@ -495,3 +495,22 @@ def test_realtime_models_validate_their_arguments():
             speech=sf.models.fake_speech(),
             realtime=sf.models.fake_realtime(),
         )
+
+
+def test_replay_returns_missed_events_with_their_sequence_numbers():
+    agent = sf.Agent("x", sf.models.echo())
+    with serve_in_thread(agent) as url:
+
+        async def main():
+            async with await connect_agent(url) as conn:
+                conn.send_text("hello there")
+                seen = await frames_until(conn, "output.completed")
+                conn.replay(0)
+                replayed = await frames_until(conn, "command.ack")
+                ack = replayed[-1]["payload"]["result"]
+                assert ack["status"] == "replayed"
+                again = [(f["server_seq"], f["type"]) for f in replayed[:-1]]
+                assert again == [(f["server_seq"], f["type"]) for f in seen]
+                assert ack["count"] == len(seen)
+
+        run(main())

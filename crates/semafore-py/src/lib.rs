@@ -5,8 +5,10 @@
 //! blocking thread, so a handler that holds the GIL or blocks its loop delays only other
 //! handlers, never an interrupt or the output fence. Values cross the boundary as JSON strings.
 
+mod actions;
 mod client;
 mod hooks;
+mod provider;
 mod sim;
 
 use hooks::PyHooks;
@@ -64,6 +66,24 @@ impl PyModel {
         Ok(Self {
             inner: Arc::new(inner),
         })
+    }
+
+    /// A chat model written in Python. `provider` has the coroutine `_stream(request_json,
+    /// sink)`, run on `event_loop` (the agent's loop).
+    #[staticmethod]
+    #[pyo3(signature = (provider, event_loop, name, tool_calls=false, vision=false))]
+    fn python(
+        provider: Py<PyAny>,
+        event_loop: Py<PyAny>,
+        name: String,
+        tool_calls: bool,
+        vision: bool,
+    ) -> Self {
+        Self {
+            inner: Arc::new(provider::PyChatModel::new(
+                provider, event_loop, name, tool_calls, vision,
+            )),
+        }
     }
 
     /// A scripted model. `scripts_json` is a list of scripts, each a list of steps
@@ -211,6 +231,28 @@ impl PySpeech {
         .map_err(value_err)?;
         Ok(Self {
             inner: Arc::new(inner),
+        })
+    }
+
+    /// A speech model written in Python. `provider` has the coroutine
+    /// `_synthesize(request_json, sink)`, run on `event_loop` (the agent's loop).
+    #[staticmethod]
+    fn python(
+        provider: Py<PyAny>,
+        event_loop: Py<PyAny>,
+        name: String,
+        sample_rate: u32,
+    ) -> PyResult<Self> {
+        if !(8_000..=48_000).contains(&sample_rate) {
+            return Err(value_err("sample_rate must be 8000 to 48000 Hz"));
+        }
+        Ok(Self {
+            inner: Arc::new(provider::PySpeechModel::new(
+                provider,
+                event_loop,
+                name,
+                sample_rate,
+            )),
         })
     }
 
@@ -427,14 +469,16 @@ pub struct PyAgentSpec {
     vad: Option<semafore_media::silero::SileroModel>,
     hooks: Arc<PyHooks>,
     revision: Option<String>,
+    actions: Option<Py<actions::PyActionStore>>,
 }
 
 #[pymethods]
 impl PyAgentSpec {
     /// `agent` provides the coroutines `_call_tool`, `_on_change` and `_run_task`;
-    /// `tools_json` is a list of `{"name", "description", "parameters"}`.
+    /// `tools_json` is a list of `{"name", "description", "parameters"}`; `actions_json` lists
+    /// durable actions (`_execute_action` / `_readback_action`), recorded in `action_store`.
     #[new]
-    #[pyo3(signature = (model, agent, event_loop, system_prompt, tools_json, watched, revision=None, transcriber=false, speech=None, vad=None, realtime=None))]
+    #[pyo3(signature = (model, agent, event_loop, system_prompt, tools_json, watched, revision=None, transcriber=false, speech=None, vad=None, realtime=None, actions_json="[]".to_owned(), action_store=None))]
     // Mirrors the keyword call in `Agent._spec`; a wrapper struct would only move the list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -449,8 +493,14 @@ impl PyAgentSpec {
         speech: Option<&PySpeech>,
         vad: Option<&PyVad>,
         realtime: Option<&PyRealtime>,
+        actions_json: String,
+        action_store: Option<Py<actions::PyActionStore>>,
     ) -> PyResult<Self> {
         let tools = serde_json::from_str(&tools_json).map_err(value_err)?;
+        let specs = actions::parse_specs(&actions_json).map_err(value_err)?;
+        if !specs.is_empty() && action_store.is_none() {
+            return Err(value_err("actions need an action store"));
+        }
         let hooks = PyHooks::new(
             agent,
             event_loop,
@@ -458,6 +508,7 @@ impl PyAgentSpec {
             tools,
             watched,
             transcriber,
+            specs,
         );
         Ok(Self {
             model: model.inner.clone(),
@@ -466,6 +517,7 @@ impl PyAgentSpec {
             vad: vad.map(|v| v.silero.clone()),
             hooks: Arc::new(hooks),
             revision,
+            actions: action_store,
         })
     }
 }
@@ -534,11 +586,22 @@ impl PyServer {
         if let Some(silero) = &spec.vad {
             runtime.options.audio = runtime.options.audio.clone().with_silero(silero.clone());
         }
-        let runtime = Arc::new(runtime);
+        if let Some(store) = &spec.actions {
+            runtime = runtime.with_actions(store.get().actions(spec.revision.as_deref()));
+        }
+        // On Semafore the platform assigns the ICE UDP port; WebRTC then serves `/signal`.
+        let webrtc = semafore_server::webrtc::WebRtcConfig::from_env().map_err(value_err)?;
         let stop = self.stop.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let _stop_on_drop = stop.clone().drop_guard();
             let listener = tokio::net::TcpListener::from_std(listener).map_err(runtime_err)?;
+            if let Some(config) = webrtc {
+                let hub = semafore_server::webrtc::WebRtc::bind(config)
+                    .await
+                    .map_err(runtime_err)?;
+                runtime = runtime.with_webrtc(hub);
+            }
+            let runtime = Arc::new(runtime);
             semafore_server::serve(listener, runtime, stop)
                 .await
                 .map_err(runtime_err)
@@ -632,9 +695,14 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySpeech>()?;
     m.add_class::<PyRealtime>()?;
     m.add_class::<PyVad>()?;
+    m.add_class::<provider::PySink>()?;
     m.add_class::<PySession>()?;
     m.add_class::<PyAgentSpec>()?;
     m.add_class::<PyServer>()?;
+    m.add_class::<actions::PyActionStore>()?;
+    m.add_function(wrap_pyfunction!(actions::sign_decision, m)?)?;
+    m.add_function(wrap_pyfunction!(actions::decision_public_key, m)?)?;
+    m.add_function(wrap_pyfunction!(actions::action_digest, m)?)?;
     m.add_class::<client::PyClient>()?;
     m.add_function(wrap_pyfunction!(run_transcript, m)?)?;
     m.add_function(wrap_pyfunction!(encode_audio_frame, m)?)?;

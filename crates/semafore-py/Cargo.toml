@@ -19,8 +19,10 @@ doctest = false
 semafore-core.workspace = true
 semafore-models.workspace = true
 # Python wheels ship Silero VAD (pure-Rust tract; the model file is supplied by the user).
-semafore-server = { workspace = true, features = ["silero"] }
+semafore-server = { workspace = true, features = ["silero", "webrtc"] }
 semafore-media = { workspace = true, features = ["silero"] }
+semafore-actions = { workspace = true, features = ["sign", "postgres"] }
+serde.workspace = true
 serde_json.workspace = true
 # test-util: `simulate` runs the driver on a paused clock.
 tokio = { workspace = true, features = ["net", "test-util"] }
