@@ -22,6 +22,7 @@
   th, td { text-align: right; padding: 4px 8px; border-bottom: 1px solid #8883; }
   th:first-child, td:first-child { text-align: left; }
   #state { font-weight: 600; }
+  #world { width: 320px; aspect-ratio: 4 / 3; image-rendering: pixelated; background: #0003; border-radius: 8px; outline-offset: 2px; }
 </style>
 </head>
 <body>
@@ -48,6 +49,21 @@
   </div>
   <div id="log" aria-live="polite"></div>
 </div>
+
+<h2 style="font-size:1.05rem">World model</h2>
+<div class="grid">
+  <canvas id="world" tabindex="0" aria-label="World view: focus it and steer with the arrow keys"></canvas>
+  <div>
+    <p class="muted">Click the view, then steer with the arrow keys. Frames are dropped, never queued: the newest one is drawn.</p>
+    <div class="row">
+      <button id="world-reset" disabled>New episode</button>
+      <button id="world-pause" disabled>Pause</button>
+      <span id="world-state" class="muted"></span>
+    </div>
+    <p class="muted" id="world-stats"></p>
+  </div>
+</div>
+<audio id="rtc-audio" autoplay></audio>
 
 <h2 style="font-size:1.05rem">Latency (ms)</h2>
 <table>

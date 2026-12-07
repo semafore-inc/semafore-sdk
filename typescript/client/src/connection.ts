@@ -1,4 +1,4 @@
-/** One attached session with a Semafore agent over WebSocket. */
+/** One attached session with a Semafore agent over WebSocket (or WebRTC, see `webrtc.ts`). */
 
 import {
   type AudioCodec,
@@ -56,6 +56,37 @@ export class RuntimeRefused extends Error {
     this.code = error.code;
     this.error = error;
   }
+}
+
+/**
+ * A message channel that carries the runtime protocol: a WebSocket, or the WebRTC `control`
+ * data channel. Text frames are JSON, binary frames are the protocol's binary frames.
+ */
+export interface Transport {
+  send(data: string | Uint8Array): void;
+  readonly open: boolean;
+  close(code?: number): void;
+  /** Set by the connection; called with each message's data. */
+  onmessage: ((data: unknown) => void) | undefined;
+  /** Set by the connection; called once when the channel closes or fails. */
+  onclose: ((reason: string) => void) | undefined;
+}
+
+/** Adapts a WebSocket to {@link Transport}. */
+export function webSocketTransport(ws: WebSocket): Transport {
+  const t: Transport = {
+    send: (data) => ws.send(data as string),
+    get open() {
+      return ws.readyState === 1;
+    },
+    close: (code = 1000) => ws.close(code),
+    onmessage: undefined,
+    onclose: undefined,
+  };
+  ws.onmessage = (ev: MessageEvent) => t.onmessage?.(ev.data);
+  ws.onclose = (ev: CloseEvent) => t.onclose?.(ev.reason || `closed (${ev.code})`);
+  ws.onerror = () => t.onclose?.("connection error");
+  return t;
 }
 
 export interface AudioTrackOptions {
@@ -174,8 +205,13 @@ export class AgentConnection implements AsyncIterable<Frame> {
    * iterator: a stream at 30 fps would outrun any reader, so only the newest one matters.
    */
   onWorldFrame: ((frame: WorldFrame) => void) | undefined;
+  /**
+   * The highest `server_seq` received after the welcome: the cursor for `runtime.replay`
+   * after a reattach.
+   */
+  lastServerSeq = 0;
 
-  #ws: WebSocket;
+  #transport: Transport;
   #commandWindow: string;
   #commands = 0;
   #tracks = 0;
@@ -187,9 +223,13 @@ export class AgentConnection implements AsyncIterable<Frame> {
   #closeReason: string | undefined;
   #worldActions = 0;
 
-  /** Use {@link connectAgent}. */
-  constructor(ws: WebSocket, welcome: Welcome) {
-    this.#ws = ws;
+  /**
+   * Use {@link connectAgent} or `connectAgentWebRtc`. `previous` is the earlier attachment of
+   * the same session after a reattach: the runtime kept its state, so command IDs, track and
+   * observation sequences, world `action_seq` and the replay cursor continue from it.
+   */
+  constructor(ws: Transport, welcome: Welcome, previous?: AgentConnection) {
+    this.#transport = ws;
     this.welcome = welcome;
     this.sessionId = welcome.session_id;
     this.attachmentEpoch = welcome.attachment_epoch;
@@ -198,9 +238,20 @@ export class AgentConnection implements AsyncIterable<Frame> {
     this.audioOutput = welcome.payload.audio_output;
     this.world = welcome.payload.world;
     this.#commandWindow = welcome.payload.command_window.id;
-    ws.onmessage = (ev: MessageEvent) => this.#onMessage(ev.data);
-    ws.onclose = (ev: CloseEvent) => this.#onClose(ev.reason || `closed (${ev.code})`);
-    ws.onerror = () => this.#onClose("connection error");
+    if (previous !== undefined) {
+      if (previous.sessionId !== welcome.session_id) {
+        throw new ProtocolError("a reattach must continue the same session");
+      }
+      this.#commands = previous.#commands;
+      this.#tracks = previous.#tracks;
+      this.#trackSeq = new Map(previous.#trackSeq);
+      this.#worldActions = previous.#worldActions;
+      this.generation = previous.generation;
+      this.worldEpisode = previous.worldEpisode;
+      this.lastServerSeq = previous.lastServerSeq;
+    }
+    ws.onmessage = (data) => this.#onMessage(data);
+    ws.onclose = (reason) => this.#onClose(reason);
   }
 
   has(feature: string): boolean {
@@ -336,7 +387,7 @@ export class AgentConnection implements AsyncIterable<Frame> {
   }
 
   close(): void {
-    this.#ws.close(1000);
+    this.#transport.close(1000);
   }
 
   // ---- receiving -------------------------------------------------------------------------
@@ -416,10 +467,10 @@ export class AgentConnection implements AsyncIterable<Frame> {
   }
 
   #send(data: string | Uint8Array): void {
-    if (this.#closed || this.#ws.readyState !== 1) {
+    if (this.#closed || !this.#transport.open) {
       throw new ProtocolError(`connection is closed${this.#closeReason ? `: ${this.#closeReason}` : ""}`);
     }
-    this.#ws.send(data as string);
+    this.#transport.send(data);
   }
 
   #onMessage(data: unknown): void {
@@ -435,8 +486,12 @@ export class AgentConnection implements AsyncIterable<Frame> {
       frame = parseFrame(data, this.audioOutput?.binary_id);
     } catch (e) {
       this.#onClose(`invalid frame from the runtime: ${(e as Error).message}`);
-      this.#ws.close(1002);
+      this.#transport.close(1002);
       return;
+    }
+    const seq = (frame as { server_seq?: unknown }).server_seq;
+    if (typeof seq === "number" && seq > this.lastServerSeq) {
+      this.lastServerSeq = seq;
     }
     if (frame.type === "output.delta") {
       this.generation = Math.max(this.generation, frame.payload.generation);
@@ -459,7 +514,7 @@ export class AgentConnection implements AsyncIterable<Frame> {
       frame = decodeWorldFrame(bytes);
     } catch (e) {
       this.#onClose(`invalid world frame from the runtime: ${(e as Error).message}`);
-      this.#ws.close(1002);
+      this.#transport.close(1002);
       return;
     }
     // Frames in flight when a reset was accepted belong to the older episode.
@@ -532,38 +587,60 @@ export async function connectAgent(url: string, opts: ConnectOptions = {}): Prom
   const ws = new Ctor(url, protocols);
   ws.binaryType = "arraybuffer";
   const timeoutMs = opts.timeoutMs ?? 10_000;
-
-  const welcome = await new Promise<Welcome>((resolve, reject) => {
-    const fail = (err: Error): void => {
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ws.onopen = ws.onerror = ws.onclose = null;
+      ws.close();
+      reject(new Error("timed out connecting to the agent"));
+    }, timeoutMs);
+    ws.onopen = () => {
       clearTimeout(timer);
-      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+      resolve();
+    };
+    ws.onerror = () => {
+      clearTimeout(timer);
+      reject(new Error("could not connect to the agent"));
+    };
+    ws.onclose = (ev: CloseEvent) => {
+      clearTimeout(timer);
+      reject(new Error(`the agent closed the connection (${ev.code})`));
+    };
+  });
+  ws.onopen = null;
+  const transport = webSocketTransport(ws);
+  const welcome = await negotiate(transport, opts, timeoutMs);
+  return new AgentConnection(transport, welcome);
+}
+
+/**
+ * Sends `runtime.hello` on an open transport and waits for `runtime.welcome`. Closes the
+ * transport and rejects on a refusal, a wrong first frame, a close or the timeout.
+ */
+export async function negotiate(
+  transport: Transport,
+  opts: Pick<ConnectOptions, "required" | "optional">,
+  timeoutMs: number,
+): Promise<Welcome> {
+  return await new Promise<Welcome>((resolve, reject) => {
+    const settle = (): void => {
+      clearTimeout(timer);
+      transport.onmessage = transport.onclose = undefined;
+    };
+    const fail = (err: Error): void => {
+      settle();
       try {
-        ws.close();
+        transport.close();
       } catch {
         // Already closed.
       }
       reject(err);
     };
-    const timer = setTimeout(() => fail(new Error("timed out connecting to the agent")), timeoutMs);
-    ws.onopen = () => {
-      ws.send(
-        JSON.stringify({
-          v: PROTOCOL_VERSION,
-          type: "runtime.hello",
-          payload: {
-            versions: [PROTOCOL_VERSION],
-            required: [...(opts.required ?? [Feature.textControl])],
-            optional: [...(opts.optional ?? [Feature.taskStatus])],
-          },
-        }),
-      );
-    };
-    ws.onerror = () => fail(new Error("could not connect to the agent"));
-    ws.onclose = (ev: CloseEvent) => fail(new Error(`the agent closed the connection during negotiation (${ev.code})`));
-    ws.onmessage = (ev: MessageEvent) => {
+    const timer = setTimeout(() => fail(new Error("timed out waiting for runtime.welcome")), timeoutMs);
+    transport.onclose = (reason) => fail(new Error(`the agent closed the connection during negotiation (${reason})`));
+    transport.onmessage = (data) => {
       let frame: { type?: string; payload?: unknown };
       try {
-        frame = JSON.parse(String(ev.data)) as { type?: string; payload?: unknown };
+        frame = JSON.parse(typeof data === "string" ? data : "") as { type?: string; payload?: unknown };
       } catch {
         fail(new ProtocolError("expected runtime.welcome, got a non-JSON frame"));
         return;
@@ -573,10 +650,20 @@ export async function connectAgent(url: string, opts: ConnectOptions = {}): Prom
       } else if (frame.type !== "runtime.welcome") {
         fail(new ProtocolError(`expected runtime.welcome, got ${frame.type}`));
       } else {
-        clearTimeout(timer);
+        settle();
         resolve(frame as Welcome);
       }
     };
+    transport.send(
+      JSON.stringify({
+        v: PROTOCOL_VERSION,
+        type: "runtime.hello",
+        payload: {
+          versions: [PROTOCOL_VERSION],
+          required: [...(opts.required ?? [Feature.textControl])],
+          optional: [...(opts.optional ?? [Feature.taskStatus])],
+        },
+      }),
+    );
   });
-  return new AgentConnection(ws, welcome);
 }

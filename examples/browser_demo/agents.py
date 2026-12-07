@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 import semafore as sf
+from ball_world import BallWorld
 
 INSTRUCTIONS = (
     "You are a helpful voice assistant that can see through the user's camera. Answer in one"
@@ -96,6 +97,7 @@ def offline_agent() -> sf.Agent:
         model,
         instructions="Describe what the camera shows and answer briefly.",
         speech=sf.models.fake_speech(sample_rate=24_000, ms_per_char=45),
+        world=BallWorld(),
     )
 
     @agent.transcriber
@@ -122,6 +124,7 @@ def live_agent(choice: LiveChoice) -> sf.Agent:
         speech=_speech(choice),
         transcriber=sf.models.deepgram(),
         vad=vad(),
+        world=BallWorld(),
     )
 
 
@@ -133,6 +136,7 @@ def _realtime_agent(realtime: sf.models.Realtime) -> sf.Agent:
         instructions=INSTRUCTIONS,
         realtime=realtime,
         vad=vad(),
+        world=BallWorld(),
     )
 
 

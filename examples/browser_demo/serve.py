@@ -21,6 +21,9 @@ variables must be set in this process's environment; the demo checks only that t
     --live --mode openai-realtime           OpenAI Realtime, hearing and seeing directly
     --live --mode gemini-live               Gemini Live, hearing and seeing directly
 
+``--webrtc`` also serves WebRTC on a local UDP port; open the page with ``&transport=webrtc``
+to attach over it (protocol on a data channel, microphone and replies as Opus RTP).
+
 Set SEMAFORE_SILERO_MODEL (``make sdk-models``) to detect speech with Silero rather than energy.
 """
 
@@ -29,6 +32,7 @@ from __future__ import annotations
 import argparse
 import functools
 import http.server
+import os
 import threading
 from pathlib import Path
 
@@ -58,7 +62,12 @@ def main() -> None:
     parser.add_argument("--chat-model")
     parser.add_argument("--speech", choices=SPEECHES, default="openai")
     parser.add_argument("--voice")
+    parser.add_argument("--webrtc", action="store_true", help="also serve WebRTC (UDP)")
+    parser.add_argument("--ice-port", type=int, default=8766, help="WebRTC UDP port")
     args = parser.parse_args()
+    if args.webrtc:
+        # The runtime reads these when it starts; it advertises 127.0.0.1 by default.
+        os.environ["SEMA_WEBRTC_ICE_UDP_PORT"] = str(args.ice_port)
     try:
         agent = (
             live_agent(LiveChoice(args.mode, args.chat, args.chat_model, args.speech, args.voice))
@@ -73,7 +82,10 @@ def main() -> None:
     try:
         with serve_in_thread(agent, port=args.agent_port) as url:
             agent_url = url.replace("http://", "ws://")
-            print(f"open http://localhost:{args.page_port}/{PAGE}?agent={agent_url}", flush=True)
+            page_url = f"http://localhost:{args.page_port}/{PAGE}?agent={agent_url}"
+            print(f"open {page_url}", flush=True)
+            if args.webrtc:
+                print(f"over WebRTC: {page_url}&transport=webrtc", flush=True)
             threading.Event().wait()
     except KeyboardInterrupt:
         pass

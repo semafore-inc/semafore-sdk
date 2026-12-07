@@ -2,6 +2,8 @@
 import {
   Camera,
   connectAgent,
+  connectAgentWebRtc,
+  WorldView,
   LatencyMeter,
   METRICS,
   Microphone,
@@ -24,6 +26,9 @@ const TARGETS = {
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const agentUrl = params.get("agent") ?? "ws://127.0.0.1:8765/agent";
+// ?transport=webrtc attaches over WebRTC (serve.py --webrtc): the protocol on a data channel,
+// microphone and spoken replies as Opus RTP. The microphone is captured at connect time.
+const webrtc = params.get("transport") === "webrtc";
 
 let conn;
 let audio;
@@ -32,6 +37,8 @@ let mic;
 let camera;
 const meter = new LatencyMeter();
 const onsets = new OnsetDetector();
+let rtcMic;
+let world;
 let replyText = "";
 let replyEl;
 
@@ -49,7 +56,7 @@ function setState(text) {
 }
 
 function enable(on) {
-  for (const id of ["mic", "camera", "interrupt", "text", "send", "download"]) {
+  for (const id of ["mic", "camera", "interrupt", "text", "send", "download", "world-reset", "world-pause"]) {
     $(id).disabled = !on;
   }
 }
@@ -79,10 +86,32 @@ async function connect() {
     audio = new AudioContext();
     // Opus (about a tenth of PCM's bandwidth) where WebCodecs can decode it; ?codec=pcm opts out.
     const opus = params.get("codec") !== "pcm" && (await opusSupported());
-    conn = await connectAgent(agentUrl, {
-      required: ["text.control"],
-      optional: ["task.status", "playback.ack", "audio.input", "audio.output", "video.input", ...(opus ? ["audio.opus"] : [])],
-    });
+    const optional = ["task.status", "audio.input", "audio.output", "video.input", "world.stream"];
+    if (webrtc) {
+      // RTP playback has no per-chunk clock, so playback.ack is not requested over WebRTC.
+      try {
+        const media = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+        rtcMic = media.getAudioTracks()[0];
+      } catch (e) {
+        // Still attach: replies play, and typing and the camera work without a microphone.
+        log(`no microphone (${e.message}); attaching without one`);
+      }
+      conn = await connectAgentWebRtc(agentUrl, {
+        required: ["text.control"],
+        optional: [...optional, "audio.opus"],
+        microphone: rtcMic,
+      });
+      if (conn.remoteAudio !== undefined) {
+        $("rtc-audio").srcObject = conn.remoteAudio;
+      }
+    } else {
+      conn = await connectAgent(agentUrl, {
+        required: ["text.control"],
+        optional: [...optional, "playback.ack", ...(opus ? ["audio.opus"] : [])],
+      });
+    }
   } catch (e) {
     setState(`failed: ${e.message}`);
     $("connect").disabled = false;
@@ -90,14 +119,20 @@ async function connect() {
   }
   const out = conn.audioOutput;
   $("features").textContent =
-    `Negotiated: ${conn.features.join(", ")}` + (out ? `. Replies: ${out.codec} ${out.sample_rate} Hz.` : "");
-  if (out !== undefined) {
+    `Transport: ${webrtc ? "WebRTC (Opus RTP audio)" : "WebSocket"}. Negotiated: ${conn.features.join(", ")}` +
+    (out ? `. Replies: ${out.codec} ${out.sample_rate} Hz.` : "");
+  if (out !== undefined && !webrtc) {
     player = ReplyPlayer.for(conn, webAudioSink(audio), { onError: (e) => log(`reply audio: ${e.message}`) });
     setInterval(() => player.tick(), 50);
   }
   enable(true);
   $("mic").disabled = !conn.has("audio.input");
   $("camera").disabled = !conn.has("video.input");
+  if (webrtc && conn.microphoneTrack !== undefined) {
+    $("mic").textContent = "Microphone off";
+    log("microphone on (Opus RTP 48000 Hz)");
+  }
+  startWorld();
   setState("connected");
   setInterval(renderMetrics, 500);
   renderMetrics();
@@ -133,6 +168,10 @@ async function receive() {
       case "observation.gap":
         log(`gap on ${frame.payload.track_id}: ${frame.payload.from_seq}..${frame.payload.to_seq} (${frame.payload.reason})`);
         break;
+      case "world.status":
+        $("world-state").textContent = `episode ${frame.payload.episode}, ${frame.payload.state}`;
+        $("world-pause").textContent = frame.payload.state === "paused" ? "Resume" : "Pause";
+        break;
       case "runtime.error":
         log(`error ${frame.payload.code}: ${frame.payload.message}`);
         break;
@@ -145,6 +184,14 @@ async function receive() {
 }
 
 async function toggleMic() {
+  if (webrtc) {
+    // One offer per attachment: the RTP track stays, muting sends silence.
+    if (rtcMic !== undefined) {
+      rtcMic.enabled = !rtcMic.enabled;
+      $("mic").textContent = rtcMic.enabled ? "Microphone off" : "Microphone on";
+    }
+    return;
+  }
   if (mic !== undefined) {
     mic.close();
     mic = undefined;
@@ -216,6 +263,62 @@ function download() {
   a.click();
   URL.revokeObjectURL(a.href);
 }
+
+/** Keys held now; their sum is the world action, sent on every change. */
+const held = new Set();
+const KEYS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+
+function startWorld() {
+  if (conn.world === undefined) {
+    $("world-state").textContent = "The agent has no world model.";
+    return;
+  }
+  world = new WorldView($("world"), conn.world);
+  conn.onWorldFrame = (frame) => world.show(frame);
+  let last = 0;
+  const tick = setInterval(() => {
+    if (conn.closeReason !== undefined) {
+      clearInterval(tick);
+      return;
+    }
+    const f = conn.latestWorldFrame;
+    const fps = (world.drawn - last) * 2;
+    last = world.drawn;
+    $("world-stats").textContent = f
+      ? `${conn.world.model} ${conn.world.width}x${conn.world.height} ${conn.world.codec}: frame ${f.seq}, ${fps} fps drawn, ${world.skipped} skipped`
+      : "waiting for frames";
+  }, 500);
+}
+
+function steer() {
+  if (conn?.world === undefined) return;
+  let dx = 0;
+  let dy = 0;
+  for (const k of held) {
+    dx += KEYS[k][0];
+    dy += KEYS[k][1];
+  }
+  conn.worldAction({ dx, dy });
+}
+
+$("world").onkeydown = (e) => {
+  if (KEYS[e.key] === undefined || held.has(e.key)) return;
+  e.preventDefault();
+  held.add(e.key);
+  steer();
+};
+$("world").onkeyup = (e) => {
+  if (!held.delete(e.key)) return;
+  steer();
+};
+$("world").onblur = () => {
+  if (held.size > 0) {
+    held.clear();
+    steer();
+  }
+};
+$("world-reset").onclick = () => conn.worldReset({ seed: Math.floor(Math.random() * 1000) });
+$("world-pause").onclick = () => ($("world-pause").textContent === "Resume" ? conn.worldResume() : conn.worldPause());
 
 $("connect").onclick = connect;
 $("mic").onclick = () => toggleMic().catch((e) => log(`microphone: ${e.message}`));

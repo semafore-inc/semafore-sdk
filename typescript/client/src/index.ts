@@ -23,8 +23,11 @@ export {
   type ConnectOptions,
   connectAgent,
   type Frame,
+  negotiate,
   RuntimeRefused,
+  type Transport,
   type WebSocketLike,
+  webSocketTransport,
 } from "./connection.ts";
 export { Camera, type CameraOptions, scaledSize, type StillSource, videoSource } from "./camera.ts";
 export {
@@ -84,3 +87,31 @@ export {
   type WorldState,
   type WorldStatus,
 } from "./protocol.ts";
+export {
+  CONTROL_CHANNEL,
+  connectAgentWebRtc,
+  dataChannelTransport,
+  parseSignal,
+  type AttachTarget,
+  attachWebRtc,
+  type HostedSession,
+  type PeerConnectionLike,
+  SIGNAL_PATH,
+  signalUrl,
+  type WebRtcConnectOptions,
+  WebRtcConnection,
+} from "./webrtc.ts";
+export { rgb24ToRgba, WorldView } from "./world.ts";
+export {
+  type Admission,
+  AdmissionRefused,
+  admitWebRtc,
+  connectHostedWebRtc,
+  type FetchLike,
+  gatewayOrigin,
+  type HostedTarget,
+  type HostedWebRtcOptions,
+  parseAdmission,
+  type ResumeOptions,
+  resumeHostedWebRtc,
+} from "./hosted.ts";
