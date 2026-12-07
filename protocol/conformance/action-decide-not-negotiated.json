@@ -1,0 +1,37 @@
+{
+  "name": "action-decide-not-negotiated",
+  "description": "action.decide is refused with invalid_decision when action.proposal was not negotiated; nothing reaches the action store.",
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "action.decide",
+        "command_window": "cw_1",
+        "command_id": "c1",
+        "payload": {
+          "token": "sfd1.k.e30.AA"
+        }
+      },
+      "expect": [
+        "runtime.error",
+        "command.ack"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "code": "invalid_decision",
+          "message": "action.proposal was not negotiated"
+        },
+        {
+          "result": {
+            "status": "not_negotiated"
+          }
+        }
+      ]
+    }
+  ]
+}

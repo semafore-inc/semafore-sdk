@@ -1,0 +1,83 @@
+{
+  "name": "duplicate-command",
+  "description": "Plan 29 D5: a repeated command_id with the same body returns the original outcome without repeating work; a changed body conflicts.",
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "observation.submit",
+        "payload": {
+          "track_id": "user",
+          "track_seq": 1,
+          "captured_at": 1,
+          "data": {
+            "kind": "text",
+            "text": "hello"
+          }
+        }
+      },
+      "expect": []
+    },
+    {
+      "at_ms": 2,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "interaction.interrupt",
+        "payload": {
+          "generation": 1
+        },
+        "command_window": "cw_1",
+        "command_id": "cmd_1"
+      },
+      "expect": [
+        "output.invalidated",
+        "command.ack"
+      ]
+    },
+    {
+      "at_ms": 3,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "interaction.interrupt",
+        "payload": {
+          "generation": 1
+        },
+        "command_window": "cw_1",
+        "command_id": "cmd_1"
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_effects": []
+    },
+    {
+      "at_ms": 4,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "interaction.interrupt",
+        "payload": {
+          "generation": 7
+        },
+        "command_window": "cw_1",
+        "command_id": "cmd_1"
+      },
+      "expect": [
+        "runtime.error"
+      ],
+      "expect_effects": []
+    }
+  ]
+}

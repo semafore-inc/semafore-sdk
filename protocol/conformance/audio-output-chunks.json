@@ -1,0 +1,328 @@
+{
+  "name": "audio-output-chunks",
+  "description": "audio.output: synthesized audio follows its text chunk by chunk and keeps flowing after output.completed; audio ahead of its text, out of chunk order, after a chunk's last frame, for a closed generation or another output is fenced; playback.ack ranges count the same chunks.",
+  "session": {
+    "features": [
+      "text.control",
+      "task.status",
+      "audio.output",
+      "playback.ack"
+    ],
+    "audio_output": {
+      "binary_id": 1,
+      "codec": "pcm_s16le",
+      "sample_rate": 16000,
+      "channels": 1
+    }
+  },
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "observation.submit",
+        "payload": {
+          "track_id": "user",
+          "track_seq": 1,
+          "captured_at": 1,
+          "data": {
+            "kind": "text",
+            "text": "hello"
+          }
+        },
+        "command_window": "cw_1",
+        "command_id": "c1"
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_effects": [
+        "context_changed",
+        "cancel_generation",
+        "respond"
+      ]
+    },
+    {
+      "at_ms": 2,
+      "event": "output_audio",
+      "output_id": "out_1",
+      "generation": 1,
+      "chunk_seq": 1,
+      "last": false,
+      "payload": [
+        1,
+        0
+      ],
+      "expect": [],
+      "expect_effects": []
+    },
+    {
+      "at_ms": 3,
+      "event": "output_chunk",
+      "output_id": "out_1",
+      "generation": 1,
+      "text": "Hello there. ",
+      "expect": [
+        "output.delta"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "chunk_seq": 1
+        }
+      ]
+    },
+    {
+      "at_ms": 4,
+      "event": "output_audio",
+      "output_id": "out_1",
+      "generation": 1,
+      "chunk_seq": 1,
+      "last": false,
+      "payload": [
+        1,
+        0,
+        2,
+        0
+      ],
+      "expect": [],
+      "expect_effects": [
+        "send_media"
+      ]
+    },
+    {
+      "at_ms": 5,
+      "event": "output_audio",
+      "output_id": "out_1",
+      "generation": 1,
+      "chunk_seq": 2,
+      "last": true,
+      "payload": [
+        3,
+        0
+      ],
+      "expect": [],
+      "expect_effects": []
+    },
+    {
+      "at_ms": 6,
+      "event": "output_audio",
+      "output_id": "out_1",
+      "generation": 1,
+      "chunk_seq": 1,
+      "last": true,
+      "payload": [],
+      "expect": [],
+      "expect_effects": [
+        "send_media"
+      ]
+    },
+    {
+      "at_ms": 7,
+      "event": "output_chunk",
+      "output_id": "out_1",
+      "generation": 1,
+      "text": "Bye.",
+      "expect": [
+        "output.delta"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "chunk_seq": 2
+        }
+      ]
+    },
+    {
+      "at_ms": 8,
+      "event": "output_done",
+      "output_id": "out_1",
+      "generation": 1,
+      "expect": [
+        "output.completed"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "last_chunk_seq": 2
+        }
+      ]
+    },
+    {
+      "at_ms": 9,
+      "event": "output_audio",
+      "output_id": "out_1",
+      "generation": 1,
+      "chunk_seq": 2,
+      "last": false,
+      "payload": [
+        4,
+        0
+      ],
+      "expect": [],
+      "expect_effects": [
+        "send_media"
+      ]
+    },
+    {
+      "at_ms": 10,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "playback.ack",
+        "payload": {
+          "output_id": "out_1",
+          "generation": 1,
+          "chunk_start_seq": 1,
+          "chunk_end_seq": 1
+        },
+        "command_window": "cw_1",
+        "command_id": "c2"
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "result": {
+            "status": "applied",
+            "played_through": 1
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 11,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "interaction.interrupt",
+        "payload": {
+          "generation": 1
+        },
+        "command_window": "cw_1",
+        "command_id": "c3"
+      },
+      "expect": [
+        "output.invalidated",
+        "command.ack"
+      ],
+      "expect_effects": [
+        "cancel_generation"
+      ],
+      "expect_payloads": [
+        {
+          "generation": 1,
+          "reason": "user_interrupt",
+          "last_sent_chunk_seq": 2,
+          "last_played_chunk_seq": 1
+        }
+      ]
+    },
+    {
+      "at_ms": 12,
+      "event": "output_audio",
+      "output_id": "out_1",
+      "generation": 1,
+      "chunk_seq": 2,
+      "last": true,
+      "payload": [
+        5,
+        0
+      ],
+      "expect": [],
+      "expect_effects": []
+    },
+    {
+      "at_ms": 13,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "observation.submit",
+        "payload": {
+          "track_id": "user",
+          "track_seq": 2,
+          "captured_at": 2,
+          "data": {
+            "kind": "text",
+            "text": "again"
+          }
+        },
+        "command_window": "cw_1",
+        "command_id": "c4"
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_effects": [
+        "context_changed",
+        "cancel_generation",
+        "respond"
+      ]
+    },
+    {
+      "at_ms": 14,
+      "event": "output_audio",
+      "output_id": "out_1",
+      "generation": 1,
+      "chunk_seq": 2,
+      "last": true,
+      "payload": [
+        5,
+        0
+      ],
+      "expect": [],
+      "expect_effects": []
+    },
+    {
+      "at_ms": 15,
+      "event": "output_chunk",
+      "output_id": "out_2",
+      "generation": 3,
+      "text": "Sure.",
+      "expect": [
+        "output.delta"
+      ]
+    },
+    {
+      "at_ms": 16,
+      "event": "output_audio",
+      "output_id": "out_2",
+      "generation": 3,
+      "chunk_seq": 1,
+      "last": true,
+      "payload": [
+        6,
+        0
+      ],
+      "expect": [],
+      "expect_effects": [
+        "send_media"
+      ]
+    },
+    {
+      "at_ms": 17,
+      "event": "output_audio",
+      "output_id": "out_2",
+      "generation": 3,
+      "chunk_seq": 1,
+      "last": true,
+      "payload": [
+        6,
+        0
+      ],
+      "expect": [],
+      "expect_effects": []
+    }
+  ]
+}

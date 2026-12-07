@@ -32,7 +32,7 @@ playback accounting with 422 (ADR-079 describes that gateway mode for apps witho
 `webrtc`, signaling on `/signal`, ICE on UDP `ice_udp_port`, resident reconnect on. The
 platform sets `SEMA_WEBRTC_ICE_UDP_PORT` and the advertised address, which turns the runtime's
 WebRTC transport on; the same agent code serves both. Browsers attach with
-`connectHostedWebRtc({gateway, app, grant, microphone})` from `@semafore/client`, which
+`connectHostedWebRtc({gateway, app, grant, microphone})` from `@semafore-inc/client`, which
 admits through the gateway, uses the platform's TURN relay and keeps a resume grant;
 `resumeHostedWebRtc(conn)` reattaches after a lost network and replays what was missed.
 

@@ -1,8 +1,24 @@
 {
-  "name": "@semafore/runtime",
+  "name": "@semafore-inc/runtime",
   "version": "0.1.0",
   "description": "Realtime agents in TypeScript on the Semafore Rust kernel: tools, change handlers and fenced tasks.",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/semafore-inc/semafore-sdk.git",
+    "directory": "typescript/runtime"
+  },
+  "homepage": "https://github.com/semafore-inc/semafore-sdk#readme",
+  "bugs": {
+    "url": "https://github.com/semafore-inc/semafore-sdk/issues"
+  },
+  "keywords": [
+    "realtime",
+    "agents",
+    "voice",
+    "multimodal",
+    "llm"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -14,7 +30,8 @@
   },
   "files": [
     "dist",
-    "semafore.node"
+    "LICENSE",
+    "README.md"
   ],
   "engines": {
     "node": ">=22.18"
@@ -23,10 +40,15 @@
     "build:native": "node scripts/build-native.mjs",
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "prepack": "npm run build"
   },
   "devDependencies": {
     "@types/node": "24.19.4",
     "typescript": "5.9.3"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   }
 }

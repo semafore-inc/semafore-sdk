@@ -1,0 +1,87 @@
+{
+  "name": "world-not-negotiated",
+  "description": "Without world.stream (here the runtime has a world model but the client did not ask for it), world commands are refused with invalid_world_command and nothing reaches the model.",
+  "session": {
+    "features": [
+      "text.control",
+      "task.status"
+    ],
+    "world": {
+      "binary_id": 2,
+      "model": "fake-world",
+      "codec": "rgb24",
+      "width": 1,
+      "height": 1,
+      "fps": 10,
+      "capabilities": {
+        "reset": true,
+        "pause": true,
+        "text_prompt": true,
+        "action_schema": {}
+      }
+    }
+  },
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "world.action",
+        "command_window": "cw_1",
+        "command_id": "c1",
+        "payload": {
+          "action_seq": 1,
+          "value": {}
+        }
+      },
+      "expect": [
+        "runtime.error",
+        "command.ack"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "code": "invalid_world_command"
+        },
+        {
+          "result": {
+            "status": "not_negotiated"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 2,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "world.control",
+        "command_window": "cw_1",
+        "command_id": "c2",
+        "payload": {
+          "op": "pause"
+        }
+      },
+      "expect": [
+        "runtime.error",
+        "command.ack"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "code": "invalid_world_command"
+        },
+        {
+          "result": {
+            "status": "not_negotiated"
+          }
+        }
+      ]
+    }
+  ]
+}

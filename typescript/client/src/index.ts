@@ -1,8 +1,8 @@
 /**
- * `@semafore/client`: talk to a Semafore agent from a browser (or Node 22+).
+ * `@semafore-inc/client`: talk to a Semafore agent from a browser (or Node 22+).
  *
  * ```ts
- * import { connectAgent, Microphone, ReplyPlayer, webAudioSink } from "@semafore/client";
+ * import { connectAgent, Microphone, ReplyPlayer, webAudioSink } from "@semafore-inc/client";
  *
  * const conn = await connectAgent(url, { optional: ["audio.input", "audio.output", "playback.ack"] });
  * const mic = await Microphone.open(conn);

@@ -1,0 +1,386 @@
+{
+  "name": "world-stream",
+  "description": "With world.stream, the reducer owns the world episode and state: actions must increase action_seq (latest wins, handed to the runtime as world_action), pause/resume and reset report world.status, a reset advances the episode before the runtime is told so older frames are fenced, a failure of an older episode is ignored, and after the model closes every world command is refused. Frames themselves never pass through the reducer.",
+  "session": {
+    "features": [
+      "text.control",
+      "task.status",
+      "world.stream"
+    ],
+    "world": {
+      "binary_id": 2,
+      "model": "fake-world",
+      "codec": "rgb24",
+      "width": 1,
+      "height": 1,
+      "fps": 10,
+      "capabilities": {
+        "reset": true,
+        "pause": true,
+        "text_prompt": true,
+        "action_schema": {}
+      }
+    }
+  },
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "world.action",
+        "command_window": "cw_1",
+        "command_id": "c1",
+        "payload": {
+          "action_seq": 1,
+          "value": {
+            "move": "left"
+          }
+        }
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_effects": [
+        "world_action"
+      ],
+      "expect_payloads": [
+        {
+          "result": {
+            "status": "received"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 2,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "world.action",
+        "command_window": "cw_1",
+        "command_id": "c2",
+        "payload": {
+          "action_seq": 1,
+          "value": {
+            "move": "right"
+          }
+        }
+      },
+      "expect": [
+        "runtime.error",
+        "command.ack"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "code": "invalid_world_command"
+        },
+        {
+          "result": {
+            "status": "stale"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 3,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "world.control",
+        "command_window": "cw_1",
+        "command_id": "c3",
+        "payload": {
+          "op": "pause"
+        }
+      },
+      "expect": [
+        "world.status",
+        "command.ack"
+      ],
+      "expect_effects": [
+        "world_pause"
+      ],
+      "expect_payloads": [
+        {
+          "episode": 1,
+          "state": "paused"
+        },
+        {
+          "result": {
+            "status": "paused"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 4,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "world.control",
+        "command_window": "cw_1",
+        "command_id": "c4",
+        "payload": {
+          "op": "pause"
+        }
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "result": {
+            "status": "noop"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 5,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "world.control",
+        "command_window": "cw_1",
+        "command_id": "c5",
+        "payload": {
+          "op": "resume"
+        }
+      },
+      "expect": [
+        "world.status",
+        "command.ack"
+      ],
+      "expect_effects": [
+        "world_pause"
+      ],
+      "expect_payloads": [
+        {
+          "episode": 1,
+          "state": "running"
+        },
+        {
+          "result": {
+            "status": "running"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 6,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "world.control",
+        "command_window": "cw_1",
+        "command_id": "c6",
+        "payload": {
+          "op": "reset",
+          "prompt": "a beach at dusk",
+          "seed": 7
+        }
+      },
+      "expect": [
+        "world.status",
+        "command.ack"
+      ],
+      "expect_effects": [
+        "world_reset"
+      ],
+      "expect_payloads": [
+        {
+          "episode": 2,
+          "state": "running"
+        },
+        {
+          "result": {
+            "status": "reset",
+            "episode": 2
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 7,
+      "event": "world_failed",
+      "episode": 1,
+      "reason": "late failure of the old episode",
+      "expect": [],
+      "expect_effects": []
+    },
+    {
+      "at_ms": 8,
+      "event": "world_failed",
+      "episode": 2,
+      "reason": "out of memory",
+      "expect": [
+        "world.status"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "episode": 2,
+          "state": "failed",
+          "reason": "out of memory"
+        }
+      ]
+    },
+    {
+      "at_ms": 9,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "world.control",
+        "command_window": "cw_1",
+        "command_id": "c7",
+        "payload": {
+          "op": "reset"
+        }
+      },
+      "expect": [
+        "world.status",
+        "command.ack"
+      ],
+      "expect_effects": [
+        "world_reset"
+      ],
+      "expect_payloads": [
+        {
+          "episode": 3,
+          "state": "running"
+        },
+        {
+          "result": {
+            "status": "reset",
+            "episode": 3
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 10,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "world.action",
+        "command_window": "cw_1",
+        "command_id": "c8",
+        "payload": {
+          "action_seq": 2,
+          "value": {
+            "move": "up"
+          }
+        }
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_effects": [
+        "world_action"
+      ],
+      "expect_payloads": [
+        {
+          "result": {
+            "status": "received"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 11,
+      "event": "world_closed",
+      "reason": "provider disconnected",
+      "expect": [
+        "world.status"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "episode": 3,
+          "state": "closed",
+          "reason": "provider disconnected"
+        }
+      ]
+    },
+    {
+      "at_ms": 12,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "world.action",
+        "command_window": "cw_1",
+        "command_id": "c9",
+        "payload": {
+          "action_seq": 3,
+          "value": {}
+        }
+      },
+      "expect": [
+        "runtime.error",
+        "command.ack"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "code": "invalid_world_command"
+        },
+        {
+          "result": {
+            "status": "closed"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 13,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "world.control",
+        "command_window": "cw_1",
+        "command_id": "c10",
+        "payload": {
+          "op": "reset"
+        }
+      },
+      "expect": [
+        "runtime.error",
+        "command.ack"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "code": "invalid_world_command"
+        },
+        {
+          "result": {
+            "status": "closed"
+          }
+        }
+      ]
+    }
+  ]
+}

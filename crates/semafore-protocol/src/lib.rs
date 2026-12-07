@@ -2,7 +2,7 @@
 //!
 //! These serde types are the source of truth for the runtime wire contract drafted in
 //! Plan 29 D2 (`docs/plan/29-agent-runtime-contract.md`). The JSON Schemas committed under
-//! `protocol/runtime/v1/` are generated from them (see [`schemas`]) and checked for drift in CI.
+//! `protocol/v1/` are generated from them (see [`schemas`]) and checked for drift in CI.
 //!
 //! One JSON frame carries one object. `runtime.hello` is sent before the runtime envelope
 //! exists; every later frame carries the identity supplied by `runtime.welcome`.

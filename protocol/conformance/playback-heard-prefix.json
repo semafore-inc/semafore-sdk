@@ -1,0 +1,323 @@
+{
+  "name": "playback-heard-prefix",
+  "description": "ADR-079 / Plan 29 D2: playback.ack advances a contiguous played prefix within the sent chunks; output.invalidated reports it, including for a completed output still playing; late acks for a closed generation are stale.",
+  "session": {
+    "features": [
+      "text.control",
+      "task.status",
+      "playback.ack"
+    ]
+  },
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "observation.submit",
+        "payload": {
+          "track_id": "user",
+          "track_seq": 1,
+          "captured_at": 1,
+          "data": {
+            "kind": "text",
+            "text": "tell me a story"
+          }
+        }
+      },
+      "expect": [],
+      "expect_effects": [
+        "context_changed",
+        "cancel_generation",
+        "respond"
+      ]
+    },
+    {
+      "at_ms": 2,
+      "event": "output_chunk",
+      "output_id": "out_1",
+      "generation": 1,
+      "text": "Once",
+      "expect": [
+        "output.delta"
+      ]
+    },
+    {
+      "at_ms": 3,
+      "event": "output_chunk",
+      "output_id": "out_1",
+      "generation": 1,
+      "text": " upon",
+      "expect": [
+        "output.delta"
+      ]
+    },
+    {
+      "at_ms": 4,
+      "event": "output_chunk",
+      "output_id": "out_1",
+      "generation": 1,
+      "text": " a time",
+      "expect": [
+        "output.delta"
+      ]
+    },
+    {
+      "at_ms": 5,
+      "event": "output_done",
+      "output_id": "out_1",
+      "generation": 1,
+      "expect": [
+        "output.completed"
+      ],
+      "expect_payloads": [
+        {
+          "last_chunk_seq": 3
+        }
+      ]
+    },
+    {
+      "at_ms": 6,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "playback.ack",
+        "payload": {
+          "output_id": "out_1",
+          "generation": 1,
+          "chunk_start_seq": 1,
+          "chunk_end_seq": 1
+        },
+        "command_window": "cw_1",
+        "command_id": "cmd_1"
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_payloads": [
+        {
+          "result": {
+            "status": "applied",
+            "played_through": 1
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 7,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "playback.ack",
+        "payload": {
+          "output_id": "out_1",
+          "generation": 1,
+          "chunk_start_seq": 3,
+          "chunk_end_seq": 3
+        },
+        "command_window": "cw_1",
+        "command_id": "cmd_2"
+      },
+      "expect": [
+        "runtime.error",
+        "command.ack"
+      ],
+      "expect_payloads": [
+        {
+          "code": "invalid_playback_ack"
+        },
+        {
+          "result": {
+            "status": "rejected"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 8,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "playback.ack",
+        "payload": {
+          "output_id": "out_1",
+          "generation": 1,
+          "chunk_start_seq": 2,
+          "chunk_end_seq": 4
+        },
+        "command_window": "cw_1",
+        "command_id": "cmd_3"
+      },
+      "expect": [
+        "runtime.error",
+        "command.ack"
+      ],
+      "expect_payloads": [
+        {
+          "code": "invalid_playback_ack"
+        },
+        null
+      ]
+    },
+    {
+      "at_ms": 9,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "playback.ack",
+        "payload": {
+          "output_id": "out_1",
+          "generation": 1,
+          "chunk_start_seq": 2,
+          "chunk_end_seq": 2
+        }
+      },
+      "expect": []
+    },
+    {
+      "at_ms": 10,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "interaction.interrupt",
+        "payload": {
+          "generation": 1
+        },
+        "command_window": "cw_1",
+        "command_id": "cmd_4"
+      },
+      "expect": [
+        "output.invalidated",
+        "command.ack"
+      ],
+      "expect_payloads": [
+        {
+          "generation": 1,
+          "next_generation": 2,
+          "reason": "user_interrupt",
+          "last_sent_chunk_seq": 3,
+          "last_played_chunk_seq": 2
+        },
+        null
+      ],
+      "expect_effects": [
+        "cancel_generation"
+      ]
+    },
+    {
+      "at_ms": 11,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "playback.ack",
+        "payload": {
+          "output_id": "out_1",
+          "generation": 1,
+          "chunk_start_seq": 3,
+          "chunk_end_seq": 3
+        },
+        "command_window": "cw_1",
+        "command_id": "cmd_5"
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_payloads": [
+        {
+          "result": {
+            "status": "stale"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 12,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "observation.submit",
+        "payload": {
+          "track_id": "user",
+          "track_seq": 2,
+          "captured_at": 12,
+          "data": {
+            "kind": "text",
+            "text": "another one"
+          }
+        }
+      },
+      "expect": [],
+      "expect_effects": [
+        "context_changed",
+        "cancel_generation",
+        "respond"
+      ]
+    },
+    {
+      "at_ms": 13,
+      "event": "output_chunk",
+      "output_id": "out_2",
+      "generation": 3,
+      "text": "Sure.",
+      "expect": [
+        "output.delta"
+      ]
+    },
+    {
+      "at_ms": 14,
+      "event": "output_done",
+      "output_id": "out_2",
+      "generation": 3,
+      "expect": [
+        "output.completed"
+      ]
+    },
+    {
+      "at_ms": 15,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "observation.submit",
+        "payload": {
+          "track_id": "user",
+          "track_seq": 3,
+          "captured_at": 15,
+          "data": {
+            "kind": "text",
+            "text": "wait"
+          }
+        }
+      },
+      "expect": [
+        "output.invalidated"
+      ],
+      "expect_payloads": [
+        {
+          "generation": 3,
+          "next_generation": 4,
+          "reason": "superseded",
+          "last_sent_chunk_seq": 1,
+          "last_played_chunk_seq": 0
+        }
+      ]
+    }
+  ]
+}

@@ -1,10 +1,13 @@
 [package]
 name = "semafore-protocol"
-description = "Wire types for the Semafore Runtime protocol (Plan 29 D2)."
+description = "Wire types and version negotiation for the Semafore Runtime protocol."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 rust-version.workspace = true
 
 [dependencies]

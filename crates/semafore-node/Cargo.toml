@@ -1,6 +1,6 @@
 [package]
 name = "semafore-node"
-description = "Node.js bindings for the Semafore Runtime (@semafore/runtime)"
+description = "Node.js bindings for the Semafore Runtime (@semafore-inc/runtime)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

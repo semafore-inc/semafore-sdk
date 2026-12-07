@@ -1,0 +1,306 @@
+{
+  "name": "audio-tracks-and-barge-in",
+  "description": "audio.input: track.open limits and format checks; input.speech reporting; barge-in invalidates only live output; a transcribed utterance starts a user turn and blank ones do not; media gaps are reported; a closed track's late signals are ignored.",
+  "session": {
+    "features": [
+      "text.control",
+      "task.status",
+      "audio.input"
+    ]
+  },
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "track.open",
+        "payload": {
+          "track_id": "mic",
+          "binary_id": 1,
+          "codec": "pcm_s16le",
+          "sample_rate": 48000,
+          "channels": 2
+        },
+        "command_window": "cw_1",
+        "command_id": "c1"
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_effects": [
+        "open_audio_track"
+      ],
+      "expect_payloads": [
+        {
+          "result": {
+            "status": "opened"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 2,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "track.open",
+        "payload": {
+          "track_id": "mic2",
+          "binary_id": 2,
+          "codec": "pcm_s16le",
+          "sample_rate": 48000,
+          "channels": 2
+        },
+        "command_window": "cw_1",
+        "command_id": "c2"
+      },
+      "expect": [
+        "runtime.error",
+        "command.ack"
+      ],
+      "expect_payloads": [
+        {
+          "code": "invalid_track"
+        },
+        {
+          "result": {
+            "status": "rejected"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 3,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "track.open",
+        "payload": {
+          "track_id": "mic",
+          "binary_id": 1,
+          "codec": "pcm_s16le",
+          "sample_rate": 4000,
+          "channels": 2
+        },
+        "command_window": "cw_1",
+        "command_id": "c3"
+      },
+      "expect": [
+        "runtime.error",
+        "command.ack"
+      ]
+    },
+    {
+      "at_ms": 4,
+      "event": "speech",
+      "track_id": "mic",
+      "signal": {
+        "kind": "barge_in",
+        "start_us": 0
+      },
+      "expect": [],
+      "expect_effects": []
+    },
+    {
+      "at_ms": 5,
+      "event": "speech",
+      "track_id": "mic",
+      "signal": {
+        "kind": "started",
+        "start_us": 400000
+      },
+      "expect": [
+        "input.speech"
+      ],
+      "expect_payloads": [
+        {
+          "track_id": "mic",
+          "state": "started",
+          "start_us": 400000
+        }
+      ]
+    },
+    {
+      "at_ms": 6,
+      "event": "speech",
+      "track_id": "mic",
+      "signal": {
+        "kind": "ended",
+        "start_us": 400000,
+        "end_us": 1200000
+      },
+      "expect": [
+        "input.speech"
+      ],
+      "expect_payloads": [
+        {
+          "state": "ended",
+          "end_us": 1200000
+        }
+      ]
+    },
+    {
+      "at_ms": 7,
+      "event": "utterance",
+      "track_id": "mic",
+      "text": "what is this?",
+      "start_us": 400000,
+      "end_us": 1200000,
+      "expect": [],
+      "expect_effects": [
+        "context_changed",
+        "cancel_generation",
+        "respond"
+      ]
+    },
+    {
+      "at_ms": 8,
+      "event": "output_chunk",
+      "output_id": "out_1",
+      "generation": 1,
+      "text": "It is",
+      "expect": [
+        "output.delta"
+      ]
+    },
+    {
+      "at_ms": 9,
+      "event": "speech",
+      "track_id": "mic",
+      "signal": {
+        "kind": "started",
+        "start_us": 2000000
+      },
+      "expect": [
+        "input.speech"
+      ]
+    },
+    {
+      "at_ms": 10,
+      "event": "speech",
+      "track_id": "mic",
+      "signal": {
+        "kind": "barge_in",
+        "start_us": 2000000
+      },
+      "expect": [
+        "output.invalidated"
+      ],
+      "expect_effects": [
+        "cancel_generation"
+      ],
+      "expect_payloads": [
+        {
+          "generation": 1,
+          "next_generation": 2,
+          "reason": "barge_in",
+          "last_sent_chunk_seq": 1
+        }
+      ]
+    },
+    {
+      "at_ms": 11,
+      "event": "output_chunk",
+      "output_id": "out_1",
+      "generation": 1,
+      "text": " a cup",
+      "expect": []
+    },
+    {
+      "at_ms": 12,
+      "event": "utterance",
+      "track_id": "mic",
+      "text": "   ",
+      "start_us": 2000000,
+      "end_us": 2500000,
+      "expect": [],
+      "expect_effects": []
+    },
+    {
+      "at_ms": 13,
+      "event": "media_gap",
+      "track_id": "mic",
+      "from_seq": 45,
+      "to_seq": 46,
+      "reason": "missing",
+      "expect": [
+        "observation.gap"
+      ],
+      "expect_payloads": [
+        {
+          "track_id": "mic",
+          "from_seq": 45,
+          "to_seq": 46,
+          "reason": "missing"
+        }
+      ]
+    },
+    {
+      "at_ms": 14,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "track.close",
+        "payload": {
+          "track_id": "mic"
+        },
+        "command_window": "cw_1",
+        "command_id": "c4"
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_effects": [
+        "close_audio_track"
+      ]
+    },
+    {
+      "at_ms": 15,
+      "event": "speech",
+      "track_id": "mic",
+      "signal": {
+        "kind": "started",
+        "start_us": 3000000
+      },
+      "expect": []
+    },
+    {
+      "at_ms": 16,
+      "event": "utterance",
+      "track_id": "mic",
+      "text": "late",
+      "start_us": 3000000,
+      "end_us": 3500000,
+      "expect": [],
+      "expect_effects": []
+    },
+    {
+      "at_ms": 17,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "track.close",
+        "payload": {
+          "track_id": "mic"
+        },
+        "command_window": "cw_1",
+        "command_id": "c5"
+      },
+      "expect": [
+        "runtime.error",
+        "command.ack"
+      ]
+    }
+  ]
+}

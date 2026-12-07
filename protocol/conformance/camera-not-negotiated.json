@@ -1,0 +1,56 @@
+{
+  "name": "camera-not-negotiated",
+  "description": "track.open with an image codec is refused with invalid_track when video.input was not negotiated, and stills for it are ignored.",
+  "session": {
+    "features": [
+      "text.control",
+      "task.status",
+      "audio.input"
+    ]
+  },
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "track.open",
+        "payload": {
+          "track_id": "camera",
+          "binary_id": 2,
+          "codec": "jpeg"
+        },
+        "command_window": "cw_1",
+        "command_id": "c1"
+      },
+      "expect": [
+        "runtime.error",
+        "command.ack"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "code": "invalid_track",
+          "message": "video.input was not negotiated"
+        },
+        {
+          "result": {
+            "status": "rejected"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 2,
+      "event": "image",
+      "track_id": "camera",
+      "seq": 1,
+      "captured_at_ms": 0,
+      "bytes": 40000,
+      "expect": [],
+      "expect_effects": []
+    }
+  ]
+}

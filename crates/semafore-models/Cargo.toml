@@ -1,10 +1,13 @@
 [package]
 name = "semafore-models"
-description = "Model providers for the Semafore Runtime: OpenAI-compatible streaming chat and a scripted fake."
+description = "Model providers for the Semafore Runtime: streaming chat, speech, realtime duplex and world models."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 rust-version.workspace = true
 
 [dependencies]

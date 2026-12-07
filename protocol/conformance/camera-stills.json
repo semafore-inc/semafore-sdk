@@ -1,0 +1,263 @@
+{
+  "name": "camera-stills",
+  "description": "video.input: a camera track opens with an image codec and its own track limit; stills are sampled at visual_samples_per_second with a quarter interval of slack, an accepted still is kept and committed as obs.<track>, stills dropped under the budget are one overload gap and never-arrived ones a missing gap; repeats are ignored; a newer still makes a task that read the older one obsolete; a closed or unknown track's stills are ignored.",
+  "session": {
+    "features": [
+      "text.control",
+      "task.status",
+      "video.input"
+    ]
+  },
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "track.open",
+        "payload": {
+          "track_id": "camera",
+          "binary_id": 2,
+          "codec": "jpeg"
+        },
+        "command_window": "cw_1",
+        "command_id": "c1"
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_effects": [
+        "open_image_track"
+      ],
+      "expect_payloads": [
+        {
+          "result": {
+            "status": "opened"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 2,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "track.open",
+        "payload": {
+          "track_id": "camera2",
+          "binary_id": 3,
+          "codec": "webp"
+        },
+        "command_window": "cw_1",
+        "command_id": "c2"
+      },
+      "expect": [
+        "runtime.error",
+        "command.ack"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "code": "invalid_track",
+          "message": "at most 1 camera tracks may be open"
+        },
+        {
+          "result": {
+            "status": "rejected"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 100,
+      "event": "image",
+      "track_id": "camera",
+      "seq": 1,
+      "captured_at_ms": 5000,
+      "bytes": 40000,
+      "expect": [],
+      "expect_effects": [
+        "keep_image",
+        "context_changed"
+      ]
+    },
+    {
+      "at_ms": 400,
+      "event": "image",
+      "track_id": "camera",
+      "seq": 2,
+      "captured_at_ms": 5300,
+      "bytes": 40000,
+      "expect": [],
+      "expect_effects": []
+    },
+    {
+      "at_ms": 600,
+      "event": "image",
+      "track_id": "camera",
+      "seq": 3,
+      "captured_at_ms": 5500,
+      "bytes": 40000,
+      "expect": [],
+      "expect_effects": []
+    },
+    {
+      "at_ms": 1200,
+      "event": "image",
+      "track_id": "camera",
+      "seq": 5,
+      "captured_at_ms": 6100,
+      "bytes": 40000,
+      "expect": [
+        "observation.gap",
+        "observation.gap"
+      ],
+      "expect_effects": [
+        "keep_image",
+        "context_changed"
+      ],
+      "expect_payloads": [
+        {
+          "track_id": "camera",
+          "from_seq": 2,
+          "to_seq": 3,
+          "reason": "overload"
+        },
+        {
+          "track_id": "camera",
+          "from_seq": 4,
+          "to_seq": 4,
+          "reason": "missing"
+        }
+      ]
+    },
+    {
+      "at_ms": 1300,
+      "event": "spawn_task",
+      "spec": {
+        "name": "identify",
+        "reads": [
+          "obs.camera"
+        ]
+      },
+      "expect": [
+        "task.status",
+        "task.status"
+      ],
+      "expect_effects": [
+        "start_task"
+      ],
+      "expect_payloads": [
+        {
+          "state": "queued",
+          "deps": [
+            {
+              "key": "obs.camera",
+              "version": 2
+            }
+          ]
+        },
+        {
+          "state": "running"
+        }
+      ]
+    },
+    {
+      "at_ms": 1500,
+      "event": "image",
+      "track_id": "camera",
+      "seq": 5,
+      "captured_at_ms": 6100,
+      "bytes": 40000,
+      "expect": [],
+      "expect_effects": []
+    },
+    {
+      "at_ms": 2300,
+      "event": "image",
+      "track_id": "camera",
+      "seq": 6,
+      "captured_at_ms": 7200,
+      "bytes": 40000,
+      "expect": [
+        "task.status"
+      ],
+      "expect_effects": [
+        "keep_image",
+        "context_changed",
+        "cancel_task"
+      ],
+      "expect_payloads": [
+        {
+          "state": "obsolete",
+          "reason": "dependency_changed:obs.camera"
+        }
+      ]
+    },
+    {
+      "at_ms": 3100,
+      "event": "image",
+      "track_id": "camera",
+      "seq": 7,
+      "captured_at_ms": 8000,
+      "bytes": 40000,
+      "expect": [],
+      "expect_effects": [
+        "keep_image",
+        "context_changed"
+      ]
+    },
+    {
+      "at_ms": 3400,
+      "event": "image",
+      "track_id": "nope",
+      "seq": 1,
+      "captured_at_ms": 0,
+      "bytes": 40000,
+      "expect": [],
+      "expect_effects": []
+    },
+    {
+      "at_ms": 3500,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "track.close",
+        "payload": {
+          "track_id": "camera"
+        },
+        "command_window": "cw_1",
+        "command_id": "c3"
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_effects": [
+        "close_image_track"
+      ],
+      "expect_payloads": [
+        {
+          "result": {
+            "status": "closed"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 4600,
+      "event": "image",
+      "track_id": "camera",
+      "seq": 8,
+      "captured_at_ms": 8300,
+      "bytes": 40000,
+      "expect": [],
+      "expect_effects": []
+    }
+  ]
+}

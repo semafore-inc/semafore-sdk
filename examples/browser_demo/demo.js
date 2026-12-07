@@ -1,4 +1,4 @@
-// Browser voice + vision demo on @semafore/client. Served by serve.py from the SDK directory.
+// Browser voice + vision demo on @semafore-inc/client. Served by serve.py from the SDK directory.
 import {
   Camera,
   connectAgent,

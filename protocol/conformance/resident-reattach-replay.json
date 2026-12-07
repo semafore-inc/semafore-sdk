@@ -1,0 +1,204 @@
+{
+  "name": "resident-reattach-replay",
+  "description": "ADR-077 + Plan 29 D2: detach invalidates live output (reason detached) and refuses frames still queued from the lost transport; reattach advances the epoch and welcomes it; the old epoch stays fenced; runtime.replay returns every reliable event after the client's cursor with its original server_seq (never the welcome); a cursor ahead of what was sent gets replay_unavailable and a snapshot.",
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "observation.submit",
+        "payload": {
+          "track_id": "user",
+          "track_seq": 1,
+          "captured_at": 1,
+          "data": {
+            "kind": "text",
+            "text": "hi"
+          }
+        }
+      },
+      "expect": [],
+      "expect_effects": [
+        "context_changed",
+        "cancel_generation",
+        "respond"
+      ]
+    },
+    {
+      "at_ms": 2,
+      "event": "output_chunk",
+      "output_id": "out_1",
+      "generation": 1,
+      "text": "Hello",
+      "expect": [
+        "output.delta"
+      ]
+    },
+    {
+      "at_ms": 3,
+      "event": "detach",
+      "expect": [
+        "output.invalidated"
+      ],
+      "expect_effects": [
+        "cancel_generation"
+      ],
+      "expect_payloads": [
+        {
+          "generation": 1,
+          "next_generation": 2,
+          "reason": "detached",
+          "last_sent_chunk_seq": 1
+        }
+      ]
+    },
+    {
+      "at_ms": 4,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "observation.submit",
+        "payload": {
+          "track_id": "user",
+          "track_seq": 2,
+          "captured_at": 2,
+          "data": {
+            "kind": "text",
+            "text": "hi"
+          }
+        }
+      },
+      "expect": [
+        "runtime.error"
+      ],
+      "expect_payloads": [
+        {
+          "code": "stale_attachment",
+          "message": "the session is detached"
+        }
+      ]
+    },
+    {
+      "at_ms": 5,
+      "event": "output_chunk",
+      "output_id": "out_1",
+      "generation": 1,
+      "text": "late",
+      "expect": []
+    },
+    {
+      "at_ms": 6,
+      "event": "attach",
+      "epoch": 2,
+      "expect": [
+        "runtime.welcome"
+      ]
+    },
+    {
+      "at_ms": 7,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "observation.submit",
+        "payload": {
+          "track_id": "user",
+          "track_seq": 3,
+          "captured_at": 3,
+          "data": {
+            "kind": "text",
+            "text": "hi"
+          }
+        }
+      },
+      "expect": [
+        "runtime.error"
+      ],
+      "expect_payloads": [
+        {
+          "code": "stale_attachment",
+          "message": "attachment epoch is not current"
+        }
+      ]
+    },
+    {
+      "at_ms": 8,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 2,
+        "type": "runtime.replay",
+        "payload": {
+          "after_server_seq": 2
+        },
+        "command_window": "cw_1",
+        "command_id": "r1"
+      },
+      "expect": [
+        "output.invalidated",
+        "runtime.error",
+        "runtime.error",
+        "command.ack"
+      ],
+      "expect_payloads": [
+        {
+          "reason": "detached"
+        },
+        {
+          "code": "stale_attachment"
+        },
+        {
+          "code": "stale_attachment"
+        },
+        {
+          "command_id": "r1",
+          "result": {
+            "status": "replayed",
+            "count": 3,
+            "through_server_seq": 6
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 9,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 2,
+        "type": "runtime.replay",
+        "payload": {
+          "after_server_seq": 999
+        },
+        "command_window": "cw_1",
+        "command_id": "r2"
+      },
+      "expect": [
+        "runtime.error",
+        "runtime.snapshot",
+        "command.ack"
+      ],
+      "expect_payloads": [
+        {
+          "code": "replay_unavailable"
+        },
+        {
+          "through_server_seq": 9
+        },
+        {
+          "result": {
+            "status": "replay_unavailable"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -4,3 +4,9 @@ __pycache__/
 *.so
 *.pyd
 .pytest_cache/
+# Standalone repository (the platform monorepo's root .gitignore covers these there)
+node_modules/
+/typescript/*/dist/
+/python/dist/
+/npm-out/
+/wheel-env/

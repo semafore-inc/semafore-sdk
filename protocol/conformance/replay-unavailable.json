@@ -1,0 +1,26 @@
+{
+  "name": "replay-unavailable",
+  "description": "Plan 29 D2: a runtime that retains no events (replay_events 0) says so explicitly and supplies a snapshot.",
+  "session": {
+    "replay_events": 0
+  },
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "runtime.replay",
+        "payload": {
+          "after_server_seq": 0
+        }
+      },
+      "expect": [
+        "runtime.error",
+        "runtime.snapshot"
+      ]
+    }
+  ]
+}

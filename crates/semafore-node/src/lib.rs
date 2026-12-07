@@ -1,4 +1,4 @@
-//! `@semafore/runtime`'s native module: the Rust kernel exposed to Node.js (Plan 30 S4).
+//! `@semafore-inc/runtime`'s native module: the Rust kernel exposed to Node.js (Plan 30 S4).
 //!
 //! The kernel runs on napi's tokio runtime. JavaScript agent code runs on the Node event
 //! loop and is reached through a thread-safe function, so a slow handler delays only other

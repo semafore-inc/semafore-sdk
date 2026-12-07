@@ -15,7 +15,10 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/rkd0608/semafore-sdk"
+repository = "https://github.com/semafore-inc/semafore-sdk"
+readme = "README.md"
+keywords = ["realtime", "agents", "voice", "multimodal", "llm"]
+categories = ["multimedia", "network-programming", "asynchronous"]
 rust-version = "1.89"
 
 [workspace.dependencies]

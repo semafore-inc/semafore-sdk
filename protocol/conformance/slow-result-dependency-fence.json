@@ -1,0 +1,159 @@
+{
+  "name": "slow-result-dependency-fence",
+  "description": "Plan 29 D3: a background result crosses an interrupt when its dependencies are unchanged, and is discarded when the scene it read has changed.",
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "observation.submit",
+        "payload": {
+          "track_id": "camera",
+          "track_seq": 1,
+          "captured_at": 1,
+          "data": {
+            "kind": "json",
+            "value": {
+              "object": "cup"
+            }
+          }
+        }
+      },
+      "expect": []
+    },
+    {
+      "at_ms": 2,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "observation.submit",
+        "payload": {
+          "track_id": "user",
+          "track_seq": 1,
+          "captured_at": 1,
+          "data": {
+            "kind": "text",
+            "text": "what am I holding?"
+          }
+        }
+      },
+      "expect": []
+    },
+    {
+      "at_ms": 3,
+      "event": "spawn_task",
+      "spec": {
+        "name": "identify",
+        "reads": [
+          "obs.camera"
+        ],
+        "survives": "interrupt"
+      },
+      "expect": [
+        "task.status",
+        "task.status"
+      ],
+      "expect_effects": [
+        "start_task"
+      ]
+    },
+    {
+      "at_ms": 4,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "interaction.interrupt",
+        "payload": {
+          "generation": 1
+        },
+        "command_window": "cw_1",
+        "command_id": "cmd_1"
+      },
+      "expect": [
+        "output.invalidated",
+        "command.ack"
+      ]
+    },
+    {
+      "at_ms": 5,
+      "event": "task_finished",
+      "task_id": 1,
+      "outcome": {
+        "kind": "commit",
+        "key": "scene.identified",
+        "value": "a cup"
+      },
+      "expect": [
+        "task.status"
+      ],
+      "expect_effects": [
+        "context_changed"
+      ]
+    },
+    {
+      "at_ms": 6,
+      "event": "spawn_task",
+      "spec": {
+        "name": "identify",
+        "reads": [
+          "obs.camera"
+        ],
+        "survives": "interrupt"
+      },
+      "expect": [
+        "task.status",
+        "task.status"
+      ],
+      "expect_effects": [
+        "start_task"
+      ]
+    },
+    {
+      "at_ms": 7,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "observation.submit",
+        "payload": {
+          "track_id": "camera",
+          "track_seq": 2,
+          "captured_at": 2,
+          "data": {
+            "kind": "json",
+            "value": {
+              "object": "bowl"
+            }
+          }
+        }
+      },
+      "expect": [
+        "task.status"
+      ],
+      "expect_effects": [
+        "context_changed",
+        "cancel_task"
+      ]
+    },
+    {
+      "at_ms": 8,
+      "event": "task_finished",
+      "task_id": 2,
+      "outcome": {
+        "kind": "commit",
+        "key": "scene.identified",
+        "value": "a cup"
+      },
+      "expect": [],
+      "expect_effects": []
+    }
+  ]
+}

@@ -1,0 +1,160 @@
+{
+  "name": "audio-output-live-until-spoken",
+  "description": "audio.output without playback.ack: output stays live, so barge-in interrupts it, until every sent chunk's audio was sent, even after output.completed; once all audio is out, barge-in does nothing.",
+  "session": {
+    "features": [
+      "text.control",
+      "task.status",
+      "audio.input",
+      "audio.output"
+    ],
+    "audio_output": {
+      "binary_id": 1,
+      "codec": "pcm_s16le",
+      "sample_rate": 16000,
+      "channels": 1
+    }
+  },
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "track.open",
+        "payload": {
+          "track_id": "mic",
+          "binary_id": 1,
+          "codec": "pcm_s16le",
+          "sample_rate": 16000,
+          "channels": 1
+        },
+        "command_window": "cw_1",
+        "command_id": "c1"
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_effects": [
+        "open_audio_track"
+      ]
+    },
+    {
+      "at_ms": 2,
+      "event": "utterance",
+      "track_id": "mic",
+      "text": "tell me",
+      "start_us": 0,
+      "end_us": 500000,
+      "expect": [],
+      "expect_effects": [
+        "context_changed",
+        "cancel_generation",
+        "respond"
+      ]
+    },
+    {
+      "at_ms": 3,
+      "event": "output_chunk",
+      "output_id": "out_1",
+      "generation": 1,
+      "text": "One. ",
+      "expect": [
+        "output.delta"
+      ]
+    },
+    {
+      "at_ms": 4,
+      "event": "output_done",
+      "output_id": "out_1",
+      "generation": 1,
+      "expect": [
+        "output.completed"
+      ]
+    },
+    {
+      "at_ms": 5,
+      "event": "speech",
+      "track_id": "mic",
+      "signal": {
+        "kind": "barge_in",
+        "start_us": 900000
+      },
+      "expect": [
+        "output.invalidated"
+      ],
+      "expect_effects": [
+        "cancel_generation"
+      ],
+      "expect_payloads": [
+        {
+          "generation": 1,
+          "reason": "barge_in",
+          "last_sent_chunk_seq": 1
+        }
+      ]
+    },
+    {
+      "at_ms": 6,
+      "event": "utterance",
+      "track_id": "mic",
+      "text": "go on",
+      "start_us": 900000,
+      "end_us": 1400000,
+      "expect": [],
+      "expect_effects": [
+        "context_changed",
+        "cancel_generation",
+        "respond"
+      ]
+    },
+    {
+      "at_ms": 7,
+      "event": "output_chunk",
+      "output_id": "out_2",
+      "generation": 3,
+      "text": "Two.",
+      "expect": [
+        "output.delta"
+      ]
+    },
+    {
+      "at_ms": 8,
+      "event": "output_audio",
+      "output_id": "out_2",
+      "generation": 3,
+      "chunk_seq": 1,
+      "last": true,
+      "payload": [
+        7,
+        0
+      ],
+      "expect": [],
+      "expect_effects": [
+        "send_media"
+      ]
+    },
+    {
+      "at_ms": 9,
+      "event": "output_done",
+      "output_id": "out_2",
+      "generation": 3,
+      "expect": [
+        "output.completed"
+      ]
+    },
+    {
+      "at_ms": 10,
+      "event": "speech",
+      "track_id": "mic",
+      "signal": {
+        "kind": "barge_in",
+        "start_us": 2000000
+      },
+      "expect": [],
+      "expect_effects": []
+    }
+  ]
+}

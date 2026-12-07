@@ -1,0 +1,75 @@
+{
+  "$defs": {
+    "RuntimeHello": {
+      "description": "Versions and features the client can speak.",
+      "properties": {
+        "media_profiles": {
+          "default": [],
+          "description": "Media profiles the client offers, such as `text.control` or `audio.input`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "optional": {
+          "default": [],
+          "description": "Features the client can use when available.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "required": {
+          "default": [],
+          "description": "Features the client cannot work without. Any unsupported one refuses the session.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "versions": {
+          "description": "Supported protocol versions, for example `[\"1.0\"]`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "versions"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Client handshake, sent over an admitted transport before any runtime envelope.",
+  "oneOf": [
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/RuntimeHello"
+        },
+        "type": {
+          "const": "runtime.hello",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    }
+  ],
+  "properties": {
+    "v": {
+      "description": "Protocol version of the frame format itself.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "v"
+  ],
+  "title": "HelloFrame",
+  "type": "object"
+}

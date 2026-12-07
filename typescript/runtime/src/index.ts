@@ -1,8 +1,8 @@
 /**
- * `@semafore/runtime`: realtime agents in TypeScript on the Semafore Rust kernel.
+ * `@semafore-inc/runtime`: realtime agents in TypeScript on the Semafore Rust kernel.
  *
  * ```ts
- * import { Agent, models, run } from "@semafore/runtime";
+ * import { Agent, models, run } from "@semafore-inc/runtime";
  *
  * const agent = new Agent("cook", models.openaiCompatible("gpt-4o-mini"), { instructions: "Be brief." });
  * agent.tool("lookup_recipe", {
@@ -31,7 +31,8 @@ export {
 } from "./agent.ts";
 export * as models from "./models.ts";
 export { type FakeStep, Model, type OpenAiCompatibleOptions } from "./models.ts";
-export { bindingPath } from "./native.ts";
+export { bindingPath, type BindingSources, resolveBinding } from "./native.ts";
+export { type Host, PLATFORMS, type Platform, packageName, platformFor } from "./platform.ts";
 export {
   protocolVersion,
   run,

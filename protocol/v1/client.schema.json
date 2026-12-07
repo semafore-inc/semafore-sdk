@@ -1,0 +1,502 @@
+{
+  "$defs": {
+    "ActionDecide": {
+      "description": "Relays a decision the customer backend signed for a proposed action (see\n`semafore_actions::decision` for the token format). The client cannot make or change one.",
+      "properties": {
+        "token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "token"
+      ],
+      "type": "object"
+    },
+    "AudioCodec": {
+      "oneOf": [
+        {
+          "const": "pcm_s16le",
+          "description": "Interleaved signed 16-bit little-endian PCM.",
+          "type": "string"
+        },
+        {
+          "const": "opus",
+          "description": "Opus (RFC 6716), one packet per binary frame. Requires `audio.opus`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ImageCodec": {
+      "description": "Still image formats a camera track may carry, one complete image per binary frame.",
+      "enum": [
+        "jpeg",
+        "png",
+        "webp"
+      ],
+      "type": "string"
+    },
+    "InteractionInterrupt": {
+      "properties": {
+        "generation": {
+          "description": "The output generation the client wants to interrupt.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "generation"
+      ],
+      "type": "object"
+    },
+    "ObservationData": {
+      "description": "Observation payload. S1 carries text and structured (synthetic visual) samples.",
+      "oneOf": [
+        {
+          "description": "User text. Starts a new turn.",
+          "properties": {
+            "kind": {
+              "const": "text",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Structured sample, such as a synthetic scene description.",
+          "properties": {
+            "kind": {
+              "const": "json",
+              "type": "string"
+            },
+            "value": true
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ObservationSubmit": {
+      "properties": {
+        "captured_at": {
+          "description": "Capture time in the track's ticks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "data": {
+          "$ref": "#/$defs/ObservationData"
+        },
+        "track_id": {
+          "type": "string"
+        },
+        "track_seq": {
+          "description": "Monotonic per track and attachment. Gaps are reported with `observation.gap`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "track_id",
+        "track_seq",
+        "captured_at",
+        "data"
+      ],
+      "type": "object"
+    },
+    "PlaybackAck": {
+      "description": "Client attestation that output chunks finished playing (ADR-011 range semantics).\n\nRanges are inclusive and must advance the played prefix contiguously: `chunk_start_seq`\nis one past the last acknowledged chunk and `chunk_end_seq` is at most the last chunk sent.",
+      "properties": {
+        "chunk_end_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunk_start_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "output_id",
+        "generation",
+        "chunk_start_seq",
+        "chunk_end_seq"
+      ],
+      "type": "object"
+    },
+    "RuntimeReplay": {
+      "properties": {
+        "after_server_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "after_server_seq"
+      ],
+      "type": "object"
+    },
+    "TaskCancel": {
+      "properties": {
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "TrackClose": {
+      "properties": {
+        "track_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "track_id"
+      ],
+      "type": "object"
+    },
+    "TrackCodec": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AudioCodec"
+        },
+        {
+          "$ref": "#/$defs/ImageCodec"
+        }
+      ],
+      "description": "Codec of an input track: audio or still images."
+    },
+    "TrackOpen": {
+      "description": "Opens an input media track. Its frames then arrive as binary frames tagged `binary_id`\n(see [`binary`]), with a sequence number starting at 1.\n\nAn audio codec opens an audio track (`audio.input`) and needs `sample_rate` and `channels`.\nAn image codec opens a camera track (`video.input`); `sample_rate` and `channels` are then\nomitted or zero.",
+      "properties": {
+        "binary_id": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "channels": {
+          "default": 0,
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "codec": {
+          "$ref": "#/$defs/TrackCodec"
+        },
+        "sample_rate": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "track_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "track_id",
+        "binary_id",
+        "codec"
+      ],
+      "type": "object"
+    },
+    "WorldAction": {
+      "description": "A control input for the world model. `action_seq` must increase with every action on the\nsession; the frames that reflect it carry it in their header, so the client can measure\ninput-to-frame latency.",
+      "properties": {
+        "action_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "value": true
+      },
+      "required": [
+        "action_seq",
+        "value"
+      ],
+      "type": "object"
+    },
+    "WorldControl": {
+      "description": "Changes the world stream.",
+      "oneOf": [
+        {
+          "description": "Starts a new episode. No frame of an older episode is sent after this is accepted.",
+          "properties": {
+            "op": {
+              "const": "reset",
+              "type": "string"
+            },
+            "prompt": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "seed": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "pause",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "resume",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Frame sent from a client to the runtime after `runtime.welcome`.",
+  "oneOf": [
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/ObservationSubmit"
+        },
+        "type": {
+          "const": "observation.submit",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/InteractionInterrupt"
+        },
+        "type": {
+          "const": "interaction.interrupt",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/TaskCancel"
+        },
+        "type": {
+          "const": "task.cancel",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/RuntimeReplay"
+        },
+        "type": {
+          "const": "runtime.replay",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/PlaybackAck"
+        },
+        "type": {
+          "const": "playback.ack",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/TrackOpen"
+        },
+        "type": {
+          "const": "track.open",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/TrackClose"
+        },
+        "type": {
+          "const": "track.close",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/ActionDecide"
+        },
+        "type": {
+          "const": "action.decide",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/WorldAction"
+        },
+        "type": {
+          "const": "world.action",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/WorldControl"
+        },
+        "type": {
+          "const": "world.control",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    }
+  ],
+  "properties": {
+    "attachment_epoch": {
+      "description": "Fences writes from older transport attachments.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "command_id": {
+      "description": "Stable ID for a retryable command. A repeat with the same body returns the original outcome.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "command_window": {
+      "description": "Command window the `command_id` belongs to. Required with `command_id`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "session_id": {
+      "type": "string"
+    },
+    "v": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "v",
+    "session_id",
+    "attachment_epoch"
+  ],
+  "title": "ClientFrame",
+  "type": "object"
+}

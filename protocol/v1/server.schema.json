@@ -1,0 +1,1094 @@
+{
+  "$defs": {
+    "ActionProposed": {
+      "description": "An action the model proposed, as written to the durable store. The backend recomputes\n`argument_digest` from `arguments` before signing a decision for it.",
+      "properties": {
+        "action_id": {
+          "type": "string"
+        },
+        "argument_digest": {
+          "description": "`sha256:<hex>` of the canonical arguments.",
+          "type": "string"
+        },
+        "arguments": {
+          "description": "Canonical arguments (keys sorted at every level)."
+        },
+        "expires_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "policy": {
+          "description": "`confirm` (waits for a signed decision) or `permit` (authorized by a scoped policy).",
+          "type": "string"
+        },
+        "proposal_id": {
+          "type": "string"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "proposal_id",
+        "action_id",
+        "name",
+        "schema_version",
+        "arguments",
+        "argument_digest",
+        "policy",
+        "generation",
+        "expires_at_ms"
+      ],
+      "type": "object"
+    },
+    "ActionStatus": {
+      "description": "The state of an action changed. States follow D4: `awaiting_confirmation`, `authorized`,\n`executing`, `succeeded`, `failed`, `unknown`, `cancelled`.",
+      "properties": {
+        "action_id": {
+          "type": "string"
+        },
+        "proposal_id": {
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why it was cancelled or failed, or why its outcome is unknown.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "result": {
+          "description": "The executor's safe result, on success."
+        },
+        "revoke_requested": {
+          "description": "A revocation arrived after the claim, so the effect may still have happened.",
+          "type": "boolean"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action_id",
+        "proposal_id",
+        "state"
+      ],
+      "type": "object"
+    },
+    "AudioCodec": {
+      "oneOf": [
+        {
+          "const": "pcm_s16le",
+          "description": "Interleaved signed 16-bit little-endian PCM.",
+          "type": "string"
+        },
+        {
+          "const": "opus",
+          "description": "Opus (RFC 6716), one packet per binary frame. Requires `audio.opus`.",
+          "type": "string"
+        }
+      ]
+    },
+    "AudioOutputFormat": {
+      "description": "Format of the runtime's output audio frames.",
+      "properties": {
+        "binary_id": {
+          "description": "`binary_id` in the header of every output audio frame.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "channels": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "codec": {
+          "$ref": "#/$defs/AudioCodec"
+        },
+        "sample_rate": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "binary_id",
+        "codec",
+        "sample_rate",
+        "channels"
+      ],
+      "type": "object"
+    },
+    "CommandAck": {
+      "properties": {
+        "command_id": {
+          "type": "string"
+        },
+        "duplicate": {
+          "description": "True when this repeats the outcome of an earlier identical command.",
+          "type": "boolean"
+        },
+        "result": {
+          "description": "The original outcome, for example `{\"status\": \"applied\"}`."
+        }
+      },
+      "required": [
+        "command_id",
+        "duplicate",
+        "result"
+      ],
+      "type": "object"
+    },
+    "CommandWindow": {
+      "properties": {
+        "expires_in_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "max_commands": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "expires_in_ms",
+        "max_commands"
+      ],
+      "type": "object"
+    },
+    "DepRef": {
+      "description": "A context key and the version a task read.",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "key",
+        "version"
+      ],
+      "type": "object"
+    },
+    "ErrorCode": {
+      "description": "Stable error codes.",
+      "oneOf": [
+        {
+          "enum": [
+            "unsupported_version",
+            "unsupported_required_feature",
+            "invalid_frame",
+            "frame_too_large",
+            "wrong_session",
+            "stale_attachment",
+            "command_window_required",
+            "command_expired",
+            "command_conflict",
+            "command_window_full",
+            "unknown_task",
+            "replay_unavailable",
+            "control_overflow",
+            "internal"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "model_failed",
+          "description": "The responsive model failed while producing an output.",
+          "type": "string"
+        },
+        {
+          "const": "invalid_playback_ack",
+          "description": "A `playback.ack` was not negotiated, skipped chunks, or covered chunks never sent.",
+          "type": "string"
+        },
+        {
+          "const": "invalid_track",
+          "description": "A `track.open` or binary media frame was refused (feature, codec, format or ID).",
+          "type": "string"
+        },
+        {
+          "const": "invalid_decision",
+          "description": "An `action.decide` was not negotiated, or its decision was malformed, unsigned by a\nknown key, expired, or does not bind to a pending proposal.",
+          "type": "string"
+        },
+        {
+          "const": "invalid_world_command",
+          "description": "A `world.action` or `world.control` was not negotiated, not supported by the model,\nor an action did not increase `action_seq`.",
+          "type": "string"
+        }
+      ]
+    },
+    "GapReason": {
+      "oneOf": [
+        {
+          "const": "missing",
+          "description": "Sequence numbers never arrived.",
+          "type": "string"
+        },
+        {
+          "const": "overload",
+          "description": "The runtime dropped samples under its budget.",
+          "type": "string"
+        },
+        {
+          "const": "node_removed",
+          "description": "The consuming node was removed with samples still queued.",
+          "type": "string"
+        }
+      ]
+    },
+    "InputSpeech": {
+      "description": "Speech detected on an input audio track. Times are microseconds of that track's audio.",
+      "properties": {
+        "end_us": {
+          "description": "End of the last speech frame, on `ended`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "start_us": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/$defs/SpeechState"
+        },
+        "track_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "track_id",
+        "state",
+        "start_us"
+      ],
+      "type": "object"
+    },
+    "InvalidationReason": {
+      "oneOf": [
+        {
+          "enum": [
+            "user_interrupt"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "superseded",
+          "description": "A new user turn arrived while the previous output was active.",
+          "type": "string"
+        },
+        {
+          "const": "barge_in",
+          "description": "The user spoke over live output on an audio track.",
+          "type": "string"
+        },
+        {
+          "const": "detached",
+          "description": "The client's transport was lost (resident detach); nobody was listening.",
+          "type": "string"
+        }
+      ]
+    },
+    "Limits": {
+      "description": "Bounds the runtime enforces. Defaults are the Plan 29 D2 prototype CPU limits.",
+      "properties": {
+        "max_audio_tracks": {
+          "default": 1,
+          "description": "Input audio tracks open at once (with `audio.input`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_background_tasks": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_control_frame_bytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_image_bytes": {
+          "default": 262144,
+          "description": "Largest image frame, header included (with `video.input`). Control frames keep\n`max_control_frame_bytes`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_image_tracks": {
+          "default": 1,
+          "description": "Camera tracks open at once (with `video.input`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_pending_visual_samples": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_queued_control_bytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_queued_control_frames": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "visual_max_age_ms": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "visual_samples_per_second": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_control_frame_bytes",
+        "max_queued_control_frames",
+        "max_queued_control_bytes",
+        "max_pending_visual_samples",
+        "visual_samples_per_second",
+        "visual_max_age_ms",
+        "max_background_tasks"
+      ],
+      "type": "object"
+    },
+    "ObservationGap": {
+      "properties": {
+        "from_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "$ref": "#/$defs/GapReason"
+        },
+        "to_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "track_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "track_id",
+        "from_seq",
+        "to_seq",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "OutputCompleted": {
+      "properties": {
+        "context_version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_chunk_seq": {
+          "description": "Last chunk covered by this output. Zero when no chunk was sent.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "output_id",
+        "generation",
+        "context_version",
+        "last_chunk_seq"
+      ],
+      "type": "object"
+    },
+    "OutputDelta": {
+      "properties": {
+        "chunk_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "context_version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "output_id",
+        "generation",
+        "context_version",
+        "chunk_seq",
+        "text"
+      ],
+      "type": "object"
+    },
+    "OutputInvalidated": {
+      "properties": {
+        "generation": {
+          "description": "The closed generation.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_played_chunk_seq": {
+          "description": "Last chunk the client acknowledged as played, when `playback.ack` was negotiated.\nAbsent means playout is unknown. The runtime keeps only this prefix in history.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_sent_chunk_seq": {
+          "description": "Last chunk of the closed output that was sent, if an output was active.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "next_generation": {
+          "description": "The generation that replaces it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "$ref": "#/$defs/InvalidationReason"
+        }
+      },
+      "required": [
+        "generation",
+        "next_generation",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "RetryScope": {
+      "description": "Suggested scope for a retry after an error.",
+      "enum": [
+        "same_command",
+        "after_reattach",
+        "new_session",
+        "read_status",
+        "none"
+      ],
+      "type": "string"
+    },
+    "RuntimeError": {
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "message": {
+          "type": "string"
+        },
+        "retry": {
+          "$ref": "#/$defs/RetryScope"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "retry"
+      ],
+      "type": "object"
+    },
+    "RuntimeSnapshot": {
+      "properties": {
+        "actions": {
+          "description": "Latest status of each action this session proposed (with `action.proposal`).",
+          "items": {
+            "$ref": "#/$defs/ActionStatus"
+          },
+          "type": "array"
+        },
+        "context_version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/TaskStatus"
+          },
+          "type": "array"
+        },
+        "through_server_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "through_server_seq",
+        "context_version",
+        "output_generation",
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "RuntimeWelcome": {
+      "properties": {
+        "audio_output": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AudioOutputFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Format of spoken output, present when `audio.output` was negotiated."
+        },
+        "command_window": {
+          "$ref": "#/$defs/CommandWindow"
+        },
+        "features": {
+          "description": "Negotiated features: every required one plus the supported optional ones.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "limits": {
+          "$ref": "#/$defs/Limits"
+        },
+        "revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": "string"
+        },
+        "world": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorldOutputFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The world stream, present when `world.stream` was negotiated."
+        }
+      },
+      "required": [
+        "version",
+        "features",
+        "limits",
+        "command_window"
+      ],
+      "type": "object"
+    },
+    "SpeechState": {
+      "enum": [
+        "started",
+        "ended"
+      ],
+      "type": "string"
+    },
+    "TaskState": {
+      "description": "Task states from Plan 29 D3.",
+      "enum": [
+        "queued",
+        "running",
+        "completed",
+        "accepted",
+        "obsolete",
+        "expired",
+        "failed",
+        "cancelling",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "TaskStatus": {
+      "properties": {
+        "deps": {
+          "items": {
+            "$ref": "#/$defs/DepRef"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "origin_generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/TaskState"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "name",
+        "state",
+        "origin_generation",
+        "deps"
+      ],
+      "type": "object"
+    },
+    "WorldCapabilities": {
+      "description": "What the world model accepts, as it declares it.",
+      "properties": {
+        "action_schema": {
+          "default": null,
+          "description": "JSON Schema of `world.action` `value`, as the model documents it (`{}` if none)."
+        },
+        "pause": {
+          "description": "The model can pause generation; otherwise `pause` only stops delivery.",
+          "type": "boolean"
+        },
+        "reset": {
+          "description": "`world.control` `reset` is accepted.",
+          "type": "boolean"
+        },
+        "text_prompt": {
+          "description": "`reset` may carry a text `prompt`.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "reset",
+        "pause",
+        "text_prompt"
+      ],
+      "type": "object"
+    },
+    "WorldCodec": {
+      "description": "How world frames are encoded.",
+      "oneOf": [
+        {
+          "enum": [
+            "jpeg",
+            "png",
+            "webp"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "rgb24",
+          "description": "Uncompressed 8-bit RGB, row-major, `width * height * 3` bytes.",
+          "type": "string"
+        }
+      ]
+    },
+    "WorldOutputFormat": {
+      "description": "The world stream of a session, announced in `runtime.welcome`.",
+      "properties": {
+        "binary_id": {
+          "description": "`binary_id` in the header of every world frame.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/WorldCapabilities"
+        },
+        "codec": {
+          "$ref": "#/$defs/WorldCodec"
+        },
+        "fps": {
+          "description": "Frames per second the model aims for.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "model": {
+          "type": "string"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "binary_id",
+        "model",
+        "codec",
+        "width",
+        "height",
+        "fps",
+        "capabilities"
+      ],
+      "type": "object"
+    },
+    "WorldState": {
+      "description": "State of the world stream.",
+      "oneOf": [
+        {
+          "enum": [
+            "running",
+            "paused"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The episode failed; a `reset` may start another.",
+          "type": "string"
+        },
+        {
+          "const": "closed",
+          "description": "The model is gone for the rest of the session.",
+          "type": "string"
+        }
+      ]
+    },
+    "WorldStatus": {
+      "description": "Reports a change of the world stream: an episode started, paused, resumed, failed or the\nmodel closed.",
+      "properties": {
+        "episode": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/WorldState"
+        }
+      },
+      "required": [
+        "episode",
+        "state"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Frame sent from the runtime to a client.",
+  "oneOf": [
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/RuntimeWelcome"
+        },
+        "type": {
+          "const": "runtime.welcome",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/CommandAck"
+        },
+        "type": {
+          "const": "command.ack",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/ObservationGap"
+        },
+        "type": {
+          "const": "observation.gap",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/TaskStatus"
+        },
+        "type": {
+          "const": "task.status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/OutputDelta"
+        },
+        "type": {
+          "const": "output.delta",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/OutputCompleted"
+        },
+        "type": {
+          "const": "output.completed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/OutputInvalidated"
+        },
+        "type": {
+          "const": "output.invalidated",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/RuntimeSnapshot"
+        },
+        "type": {
+          "const": "runtime.snapshot",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/RuntimeError"
+        },
+        "type": {
+          "const": "runtime.error",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/InputSpeech"
+        },
+        "type": {
+          "const": "input.speech",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/ActionProposed"
+        },
+        "type": {
+          "const": "action.proposed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/ActionStatus"
+        },
+        "type": {
+          "const": "action.status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/WorldStatus"
+        },
+        "type": {
+          "const": "world.status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    }
+  ],
+  "properties": {
+    "attachment_epoch": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "reply_to": {
+      "description": "The `command_id` this event answers, if any.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "server_seq": {
+      "description": "Increases for every reliable server event in the logical session.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "session_id": {
+      "type": "string"
+    },
+    "v": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "v",
+    "session_id",
+    "attachment_epoch",
+    "server_seq"
+  ],
+  "title": "ServerFrame",
+  "type": "object"
+}

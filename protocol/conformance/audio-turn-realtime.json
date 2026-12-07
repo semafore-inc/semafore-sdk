@@ -1,0 +1,43 @@
+{
+  "name": "audio-turn-realtime",
+  "description": "audio.input with a realtime model: a complete utterance starts a user turn without text (obs.<track> holds kind audio and the speech times); unknown tracks and empty spans are ignored; a new audio turn supersedes a streaming reply.",
+  "session": {
+    "features": ["text.control", "task.status", "audio.input"]
+  },
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0", "session_id": "sess_1", "attachment_epoch": 1, "type": "track.open",
+        "payload": {"track_id": "mic", "binary_id": 1, "codec": "pcm_s16le", "sample_rate": 16000, "channels": 1},
+        "command_window": "cw_1", "command_id": "c1"
+      },
+      "expect": ["command.ack"],
+      "expect_effects": ["open_audio_track"]
+    },
+    {
+      "at_ms": 2, "event": "audio_turn", "track_id": "other", "start_us": 0, "end_us": 800000,
+      "expect": [], "expect_effects": []
+    },
+    {
+      "at_ms": 3, "event": "audio_turn", "track_id": "mic", "start_us": 800000, "end_us": 800000,
+      "expect": [], "expect_effects": []
+    },
+    {
+      "at_ms": 4, "event": "audio_turn", "track_id": "mic", "start_us": 400000, "end_us": 1200000,
+      "expect": [],
+      "expect_effects": ["context_changed", "cancel_generation", "respond"]
+    },
+    {
+      "at_ms": 5, "event": "output_chunk", "output_id": "out_1", "generation": 1, "text": "Sure",
+      "expect": ["output.delta"]
+    },
+    {
+      "at_ms": 6, "event": "audio_turn", "track_id": "mic", "start_us": 2000000, "end_us": 2600000,
+      "expect": ["output.invalidated"],
+      "expect_effects": ["context_changed", "cancel_generation", "respond"],
+      "expect_payloads": [{"generation": 1, "reason": "superseded"}]
+    }
+  ]
+}

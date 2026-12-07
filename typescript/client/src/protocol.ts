@@ -1,6 +1,6 @@
 /**
  * Semafore runtime protocol v1 (WebSocket profile): frame types and binary media framing.
- * Mirrors `sdk/crates/semafore-protocol`; the JSON Schemas are in `protocol/runtime/v1`.
+ * Mirrors `sdk/crates/semafore-protocol`; the JSON Schemas are in `sdk/protocol/v1`.
  */
 
 export const PROTOCOL_VERSION = "1.0";

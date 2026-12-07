@@ -1,0 +1,95 @@
+# CI for the semafore-sdk repository (this directory is its root once split out of the
+# platform monorepo; see scripts/split-repo.sh). Also called by release.yml before publishing.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  versions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: python3 scripts/versions.py check
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Silero model (pinned by checksum; libopus builds with the runner's cmake)
+        run: cmake --version && make models
+      - name: Clippy (all features, and each crate's defaults as published)
+        run: |
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests (schema drift, conformance transcripts, Silero)
+        run: cargo test --workspace --all-features
+      - name: Durable actions on PostgreSQL 17 with verified TLS
+        run: scripts/pg_test.sh
+      - name: Loom model checks of the edge protocol
+        run: make loom
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+
+  python:
+    # The Python package, then @semafore-inc/client against a runtime served from that build.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build and test semafore
+        working-directory: python
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install maturin pytest anthropic httpx sqlalchemy
+          VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop
+          .venv/bin/python -m pytest -q
+          .venv/bin/semafore conformance ../protocol/conformance
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - name: "@semafore-inc/client"
+        working-directory: typescript/client
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run build
+
+  node:
+    # @semafore-inc/runtime on the kernel built from source.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - name: "@semafore-inc/runtime"
+        working-directory: typescript/runtime
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build:native
+          npm run typecheck
+          npm test
+          npm run build

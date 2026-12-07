@@ -1,0 +1,78 @@
+{
+  "name": "interrupt-during-output",
+  "description": "Plan 29 D5: no superseded output enters the client after output.invalidated; late model chunks are fenced.",
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "observation.submit",
+        "payload": {
+          "track_id": "user",
+          "track_seq": 1,
+          "captured_at": 1,
+          "data": {
+            "kind": "text",
+            "text": "what is this?"
+          }
+        }
+      },
+      "expect": [],
+      "expect_effects": [
+        "context_changed",
+        "cancel_generation",
+        "respond"
+      ]
+    },
+    {
+      "at_ms": 2,
+      "event": "output_chunk",
+      "output_id": "out_1",
+      "generation": 1,
+      "text": "It is",
+      "expect": [
+        "output.delta"
+      ]
+    },
+    {
+      "at_ms": 3,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "interaction.interrupt",
+        "payload": {
+          "generation": 1
+        },
+        "command_window": "cw_1",
+        "command_id": "cmd_1"
+      },
+      "expect": [
+        "output.invalidated",
+        "command.ack"
+      ],
+      "expect_effects": [
+        "cancel_generation"
+      ]
+    },
+    {
+      "at_ms": 4,
+      "event": "output_chunk",
+      "output_id": "out_1",
+      "generation": 1,
+      "text": " a cup",
+      "expect": []
+    },
+    {
+      "at_ms": 5,
+      "event": "output_done",
+      "output_id": "out_1",
+      "generation": 1,
+      "expect": []
+    }
+  ]
+}

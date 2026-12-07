@@ -1,8 +1,24 @@
 {
-  "name": "@semafore/client",
+  "name": "@semafore-inc/client",
   "version": "0.1.0",
   "description": "Browser client for Semafore agents: text, microphone audio, spoken replies with playback acknowledgement.",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/semafore-inc/semafore-sdk.git",
+    "directory": "typescript/client"
+  },
+  "homepage": "https://github.com/semafore-inc/semafore-sdk#readme",
+  "bugs": {
+    "url": "https://github.com/semafore-inc/semafore-sdk/issues"
+  },
+  "keywords": [
+    "realtime",
+    "agents",
+    "voice",
+    "webrtc",
+    "browser"
+  ],
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.js",
@@ -14,7 +30,9 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "LICENSE",
+    "README.md"
   ],
   "engines": {
     "node": ">=22.18"
@@ -22,10 +40,15 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "prepack": "npm run build"
   },
   "devDependencies": {
     "@types/node": "24.19.4",
     "typescript": "5.9.3"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   }
 }

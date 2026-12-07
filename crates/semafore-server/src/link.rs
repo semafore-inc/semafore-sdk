@@ -30,6 +30,7 @@ pub(crate) enum Inbound {
     Binary(Vec<u8>),
     /// Microphone audio that arrived outside the control frames (WebRTC RTP), already mapped to
     /// an open audio track.
+    #[cfg(feature = "webrtc")]
     Audio(MediaPacket),
     /// Nothing to act on (keepalives).
     Skip,
@@ -297,6 +298,7 @@ fn inbound_event(
             code: ErrorCode::InvalidFrame,
             message: "binary frames need the audio.input or video.input feature".into(),
         },
+        #[cfg(feature = "webrtc")]
         Inbound::Audio(packet) => {
             if shape.audio {
                 let _ = session.media.try_send(packet);

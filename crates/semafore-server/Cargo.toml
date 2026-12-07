@@ -1,10 +1,13 @@
 [package]
 name = "semafore-server"
-description = "Session driver and WebSocket transport for the Semafore Runtime"
+description = "Session driver, WebSocket and WebRTC transports for the Semafore Runtime."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 rust-version.workspace = true
 
 [features]

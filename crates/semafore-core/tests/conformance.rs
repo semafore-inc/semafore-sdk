@@ -1,11 +1,10 @@
 use semafore_core::testing::{Transcript, run_transcript};
 use std::path::PathBuf;
 
-/// Runs every transcript in `protocol/runtime/conformance/`.
+/// Runs every transcript in `protocol/conformance/`.
 #[test]
 fn conformance_transcripts_pass() {
-    let dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../protocol/runtime/conformance");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../protocol/conformance");
     let mut paths: Vec<_> = std::fs::read_dir(&dir)
         .expect("conformance dir")
         .map(|e| e.unwrap().path())

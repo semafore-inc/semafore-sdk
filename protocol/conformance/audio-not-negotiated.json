@@ -1,0 +1,51 @@
+{
+  "name": "audio-not-negotiated",
+  "description": "track.open is refused with invalid_track when audio.input was not negotiated; speech events for an unopened track are ignored.",
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "track.open",
+        "command_window": "cw_1",
+        "command_id": "c1",
+        "payload": {
+          "track_id": "mic",
+          "binary_id": 1,
+          "codec": "pcm_s16le",
+          "sample_rate": 16000,
+          "channels": 1
+        }
+      },
+      "expect": [
+        "runtime.error",
+        "command.ack"
+      ],
+      "expect_effects": [],
+      "expect_payloads": [
+        {
+          "code": "invalid_track",
+          "message": "audio.input was not negotiated"
+        },
+        {
+          "result": {
+            "status": "rejected"
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 2,
+      "event": "speech",
+      "track_id": "mic",
+      "signal": {
+        "kind": "started",
+        "start_us": 0
+      },
+      "expect": []
+    }
+  ]
+}

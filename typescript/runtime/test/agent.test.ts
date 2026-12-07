@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { type AgentConnection, connectAgent, type Frame, RuntimeRefused } from "../../client/src/index.ts";
 import { Agent, type Change, type Context, models, protocolVersion, runConformance, serve, type TaskContext } from "../src/index.ts";
 
-const CONFORMANCE = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "protocol", "runtime", "conformance");
+const CONFORMANCE = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "protocol", "conformance");
 
 async function withAgent(agent: Agent, body: (url: string) => Promise<void>): Promise<void> {
   const served = serve(agent, { host: "127.0.0.1", port: 0 });

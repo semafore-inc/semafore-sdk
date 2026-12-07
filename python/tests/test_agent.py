@@ -11,7 +11,7 @@ from semafore._schema import parameters_schema
 from semafore.client import RuntimeRefused, connect_agent
 from semafore.testing import run_conformance, serve_in_thread
 
-CONFORMANCE = Path(__file__).resolve().parents[3] / "protocol" / "runtime" / "conformance"
+CONFORMANCE = Path(__file__).resolve().parents[2] / "protocol" / "conformance"
 
 
 def run(coro):

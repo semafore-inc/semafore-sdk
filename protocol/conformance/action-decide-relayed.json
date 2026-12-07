@@ -1,0 +1,41 @@
+{
+  "name": "action-decide-relayed",
+  "description": "With action.proposal, the reducer never judges a decision: the token is handed to the runtime (effect decide), which verifies the signature and binds it to the session's proposal. A refusal arrives later as runtime.error invalid_decision.",
+  "session": {
+    "features": [
+      "text.control",
+      "task.status",
+      "action.proposal"
+    ]
+  },
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "client",
+      "frame": {
+        "v": "1.0",
+        "session_id": "sess_1",
+        "attachment_epoch": 1,
+        "type": "action.decide",
+        "command_window": "cw_1",
+        "command_id": "c1",
+        "payload": {
+          "token": "sfd1.k.e30.AA"
+        }
+      },
+      "expect": [
+        "command.ack"
+      ],
+      "expect_effects": [
+        "decide"
+      ],
+      "expect_payloads": [
+        {
+          "result": {
+            "status": "received"
+          }
+        }
+      ]
+    }
+  ]
+}

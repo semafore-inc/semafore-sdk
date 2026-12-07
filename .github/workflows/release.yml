@@ -1,0 +1,276 @@
+# Release of the Semafore SDK: Python wheels (PyPI), @semafore-inc/runtime with its per-platform
+# kernels and @semafore-inc/client (npm), the Rust crates (crates.io), and a GitHub Release.
+#
+# A tag vX.Y.Z (scripts/versions.py set X.Y.Z first) builds and tests everything, then
+# publishes. Each registry has its own GitHub environment (pypi, npm, crates-io, github);
+# give them required reviewers so nothing publishes without a person's approval. Running
+# the workflow by hand (workflow_dispatch) builds and tests everything but publishes nothing.
+#
+# Publishing is rerunnable: a version already on a registry is skipped. See RELEASING.md.
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+  PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  versions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Every package carries the tag's version
+        run: python3 scripts/versions.py check ${{ env.PUBLISH == 'true' && format('--tag {0}', github.ref_name) || '' }}
+
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  wheels:
+    needs: versions
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, runner: ubuntu-latest, target: x86_64, manylinux: "2_28", test: true }
+          - { name: linux-aarch64, runner: ubuntu-24.04-arm, target: aarch64, manylinux: "2_28", test: true }
+          - { name: macos-arm64, runner: macos-14, target: aarch64-apple-darwin, manylinux: "", test: true }
+          - { name: macos-x86_64, runner: macos-14, target: x86_64-apple-darwin, manylinux: "", test: false }
+          - { name: windows-x64, runner: windows-latest, target: x64, manylinux: "", test: true }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+      - name: Build the abi3 wheel (Python 3.11+)
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          working-directory: python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --release --out dist
+          # libopus builds with cmake; manylinux_2_28 is AlmaLinux 8.
+          before-script-linux: dnf install -y cmake || yum install -y cmake
+      - name: Install the wheel and run every conformance transcript
+        if: matrix.test
+        shell: bash
+        run: |
+          python -m venv wheel-env
+          bin=wheel-env/bin; [ -d "$bin" ] || bin=wheel-env/Scripts
+          "$bin/python" -m pip install --no-index --find-links python/dist semafore
+          "$bin/semafore" conformance protocol/conformance
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wheels-${{ matrix.name }}
+          path: python/dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    needs: versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          working-directory: python
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wheels-sdist
+          path: python/dist/*.tar.gz
+          if-no-files-found: error
+
+  # Linux kernels build inside manylinux_2_28 so they load on glibc 2.28 and newer.
+  node-linux:
+    needs: versions
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suffix: linux-x64-gnu, runner: ubuntu-latest, target: x86_64-unknown-linux-gnu, image: "quay.io/pypa/manylinux_2_28_x86_64" }
+          - { suffix: linux-arm64-gnu, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, image: "quay.io/pypa/manylinux_2_28_aarch64" }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Toolchain
+        run: |
+          dnf install -y cmake
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - name: Build, stage and test the kernel package
+        run: |
+          cargo build --release -p semafore-node --target ${{ matrix.target }}
+          node typescript/runtime/scripts/platform-packages.mjs stage ${{ matrix.suffix }} target/${{ matrix.target }}/release/libsemafore_node.so npm-out
+          SEMAFORE_NODE_BINDING=$PWD/npm-out/${{ matrix.suffix }}/semafore.node node typescript/runtime/scripts/smoke.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: node-${{ matrix.suffix }}
+          path: npm-out/${{ matrix.suffix }}
+          if-no-files-found: error
+
+  node-other:
+    needs: versions
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suffix: darwin-arm64, runner: macos-14, target: aarch64-apple-darwin, lib: libsemafore_node.dylib, test: true }
+          - { suffix: darwin-x64, runner: macos-14, target: x86_64-apple-darwin, lib: libsemafore_node.dylib, test: false }
+          - { suffix: win32-x64-msvc, runner: windows-latest, target: x86_64-pc-windows-msvc, lib: semafore_node.dll, test: true }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - name: Build and stage the kernel package
+        run: |
+          rustup target add ${{ matrix.target }}
+          cargo build --release -p semafore-node --target ${{ matrix.target }}
+          node typescript/runtime/scripts/platform-packages.mjs stage ${{ matrix.suffix }} target/${{ matrix.target }}/release/${{ matrix.lib }} npm-out
+      - name: Load it and run every conformance transcript
+        if: matrix.test
+        run: SEMAFORE_NODE_BINDING=$PWD/npm-out/${{ matrix.suffix }}/semafore.node node typescript/runtime/scripts/smoke.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: node-${{ matrix.suffix }}
+          path: npm-out/${{ matrix.suffix }}
+          if-no-files-found: error
+
+  publish-pypi:
+    needs: [ci, wheels, sdist, node-linux, node-other]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/semafore/
+    permissions:
+      id-token: write # PyPI trusted publishing; no token is stored
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          skip-existing: true
+
+  publish-npm:
+    needs: [ci, wheels, sdist, node-linux, node-other]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@semafore-inc/runtime
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing and provenance
+    env:
+      # Only for the first release, before trusted publishers exist on npmjs.com; delete the
+      # secret once they do and npm uses the workflow's OIDC identity instead.
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+      - name: npm with trusted publishing (11.5.1 or later)
+        run: npm install -g npm@^11.5.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: node-*
+          path: npm-out
+      - name: Kernel packages, then @semafore-inc/runtime pinned to them, then @semafore-inc/client
+        run: |
+          set -euo pipefail
+          published() { npm view "$1@$2" version >/dev/null 2>&1; }
+          publish_dir() {
+            local name version
+            name=$(node -p "require('./$1/package.json').name")
+            version=$(node -p "require('./$1/package.json').version")
+            if published "$name" "$version"; then echo "skip $name@$version (already published)"; return; fi
+            (cd "$1" && npm publish --access public --provenance)
+          }
+          for dir in npm-out/node-*; do publish_dir "$dir"; done
+          (cd typescript/runtime && node scripts/platform-packages.mjs pin && npm ci --ignore-scripts --no-audit --no-fund)
+          publish_dir typescript/runtime
+          (cd typescript/client && npm ci --ignore-scripts --no-audit --no-fund)
+          publish_dir typescript/client
+
+  publish-crates:
+    needs: [ci, wheels, sdist, node-linux, node-other]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/semafore-server
+    permissions:
+      contents: read
+      id-token: write # crates.io trusted publishing
+    env:
+      HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The first publish of each crate needs CARGO_REGISTRY_TOKEN; once trusted publishing is
+      # configured for every crate on crates.io, delete the secret and this step takes over.
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+        if: env.HAS_TOKEN != 'true'
+        id: auth
+      - name: Publish in dependency order, skipping versions already there
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c "import re;print(re.search(r'\[workspace\.package\][^\[]*?^version = \"([^\"]+)\"', open('Cargo.toml').read(), re.M|re.S).group(1))")
+          for crate in semafore-protocol semafore-media semafore-models semafore-actions semafore-core semafore-server; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -A 'semafore-sdk-release' "https://crates.io/api/v1/crates/$crate/$version")
+            if [ "$code" = "200" ]; then echo "skip $crate@$version (already published)"; continue; fi
+            cargo publish -p "$crate" --locked
+          done
+
+  github-release:
+    needs: [publish-pypi, publish-npm, publish-crates]
+    runs-on: ubuntu-latest
+    environment: github
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+      - name: Release with wheels, kernels and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          cp artifacts/wheels-*/* assets/
+          for dir in artifacts/node-*; do
+            suffix=${dir#artifacts/node-}
+            cp "$dir/semafore.node" "assets/semafore-$suffix.node"
+          done
+          (cd assets && sha256sum * > SHA256SUMS)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" assets/* --clobber
+          else
+            gh release create "$TAG" assets/* --title "$TAG" --generate-notes --verify-tag
+          fi

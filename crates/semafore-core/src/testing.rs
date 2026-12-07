@@ -1,6 +1,6 @@
 //! Deterministic conformance harness.
 //!
-//! A transcript is a language-neutral JSON script (`protocol/runtime/conformance/*.json`):
+//! A transcript is a language-neutral JSON script (`protocol/conformance/*.json`):
 //! timed reducer [`Event`]s, each with the ordered server message types it must produce.
 //! The same transcripts will drive the Python and TypeScript bindings.
 //!

@@ -1,10 +1,13 @@
 [package]
 name = "semafore-actions"
-description = "Semafore Runtime durable actions (Plan 29 D4): proposals, signed decisions, atomic claims and reconciliation."
+description = "Semafore Runtime durable actions: proposals, signed decisions, atomic claims and reconciliation."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 rust-version.workspace = true
 
 [features]

@@ -100,7 +100,7 @@ fn negotiation_refuses_incompatible_version() {
 /// The committed JSON Schemas match the Rust types. Regenerate with `SEMAFORE_BLESS=1`.
 #[test]
 fn committed_schemas_match_types() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../protocol/runtime/v1");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../protocol/v1");
     let bless = std::env::var_os("SEMAFORE_BLESS").is_some();
     let mut drift = Vec::new();
     for (name, schema) in schemas() {
@@ -118,7 +118,7 @@ fn committed_schemas_match_types() {
     }
     assert!(
         drift.is_empty(),
-        "protocol/runtime/v1 is out of date for {drift:?}; run `SEMAFORE_BLESS=1 cargo test -p semafore-protocol`"
+        "protocol/v1 is out of date for {drift:?}; run `SEMAFORE_BLESS=1 cargo test -p semafore-protocol`"
     );
 }
 
