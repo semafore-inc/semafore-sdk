@@ -273,6 +273,23 @@ fn no_lost_updates_across_handles(c: &Ctx<'_>) -> Result<(), String> {
     (c.open)()
         .save(&s, None, &blank(&s, 0), &Summary::default())
         .map_err(e)?;
+    // First a fixed interleaving, so a store that ignores versions fails whatever the timing:
+    // two handles read the same version and both write against it; exactly one may win.
+    let (a, b) = ((c.open)(), (c.open)());
+    let seen_a = a.load(&s).map_err(e)?.ok_or("counter missing")?;
+    let seen_b = b.load(&s).map_err(e)?.ok_or("counter missing")?;
+    let first = a
+        .save(&s, Some(seen_a.version), &blank(&s, 1), &Summary::default())
+        .map_err(e)?;
+    let second = b
+        .save(&s, Some(seen_b.version), &blank(&s, 1), &Summary::default())
+        .map_err(e)?;
+    ensure!(
+        first == Saved::Ok && second == Saved::Conflict,
+        "two handles writing against version {} both got {first:?} / {second:?} (lost update)",
+        seen_a.version
+    );
+    // Then real concurrency on top of that one increment.
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..THREADS)
             .map(|_| {
@@ -300,7 +317,7 @@ fn no_lost_updates_across_handles(c: &Ctx<'_>) -> Result<(), String> {
             .try_for_each(|w| w.join().map_err(|_| "worker panicked".to_string())?)
     })?;
     let got = (c.open)().load(&s).map_err(e)?.ok_or("counter missing")?;
-    let total = THREADS as u64 * EACH;
+    let total = THREADS as u64 * EACH + 1;
     let n = read_n(&got.doc)?;
     ensure!(
         n == total && got.version == total + 1,
