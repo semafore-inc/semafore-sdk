@@ -37,6 +37,16 @@ Owners: GitHub org `semafore-inc`, npm org `semafore-inc` (scope `@semafore-inc`
    new crates, save it as `CARGO_REGISTRY_TOKEN`; after the first release add a trusted
    publisher to each of the six crates and delete the secret.
 
+### Status (2026-12-06)
+
+| Step | State |
+|---|---|
+| 1. Repository | Done: `semafore-inc/semafore-sdk` created **private**, `main` pushed by `split-repo.sh`. Make it public before releasing. |
+| 2. Environments | Done: `pypi`, `npm`, `crates-io`, `github`, each limited to tags `v*`. Required reviewers were refused on the private repository (free plan); add them once it is public. |
+| 3. PyPI | Done: pending publisher for `semafore` (`semafore-inc/semafore-sdk`, `release.yml`, `pypi`), on the account that requested the "Semafore" PyPI organization. A pending publisher does not reserve the name until the first release creates the project. |
+| 4. npm | Org `semafore-inc` exists with no packages. Still to do by a person: the first-release `NPM_TOKEN`. |
+| 5. crates.io | Still to do by a person: the first-release `CARGO_REGISTRY_TOKEN`. |
+
 ## Each release
 
 ```bash
