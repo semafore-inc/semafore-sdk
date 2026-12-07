@@ -1,0 +1,29 @@
+// Builds the Rust kernel's Node binding and places it beside the package as semafore.node.
+// Usage: node scripts/build-native.mjs [--release]
+import { execFileSync } from "node:child_process";
+import { copyFileSync, existsSync, renameSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const workspace = join(here, "..", "..", "..");
+const release = process.argv.includes("--release");
+const args = ["build", "-p", "semafore-node", ...(release ? ["--release"] : [])];
+execFileSync("cargo", args, { cwd: workspace, stdio: "inherit" });
+
+const names = { darwin: "libsemafore_node.dylib", linux: "libsemafore_node.so", win32: "semafore_node.dll" };
+const name = names[process.platform];
+if (name === undefined) {
+  throw new Error(`unsupported platform ${process.platform}`);
+}
+const target = process.env.CARGO_TARGET_DIR ?? join(workspace, "target");
+const built = join(target, release ? "release" : "debug", name);
+if (!existsSync(built)) {
+  throw new Error(`cargo did not produce ${built}`);
+}
+// Copy, then rename over the old file: macOS kills a process that loads a signed library
+// that was rewritten in place, so the binding must get a new inode.
+const dest = join(here, "..", "semafore.node");
+copyFileSync(built, `${dest}.tmp`);
+renameSync(`${dest}.tmp`, dest);
+console.log(`semafore.node <- ${built}`);

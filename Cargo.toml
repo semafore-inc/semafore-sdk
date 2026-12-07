@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/semafore-py",
+    "crates/semafore-node",
     "crates/semafore-protocol",
     "crates/semafore-core",
     "crates/semafore-models",

@@ -1,0 +1,38 @@
+[package]
+name = "semafore-node"
+description = "Node.js bindings for the Semafore Runtime (@semafore/runtime)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+# Exercised by sdk/typescript/runtime (node --test); a Rust test harness would need Node.
+test = false
+doctest = false
+
+[dependencies]
+semafore-core.workspace = true
+semafore-models.workspace = true
+semafore-server = { workspace = true, features = ["webrtc"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tokio-util.workspace = true
+napi = { version = "3.16", default-features = false, features = ["napi9", "async", "tokio_rt"] }
+napi-derive = "3.7"
+
+[build-dependencies]
+napi-build = "2.7"
+
+# The workspace forbids unsafe code; napi-derive's generated glue is unsafe by nature, so this
+# crate allows it and writes none by hand.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
