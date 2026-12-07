@@ -10,7 +10,7 @@ async def lookup(name: str) -> dict: ...
 sf.run(agent)
 """
 
-from . import actions, client, models, testing, vad
+from . import actions, client, models, testing, vad, worlds
 from .actions import ActionStore
 from .agent import Agent, Change, Context, Image, Models, TaskContext, Utterance
 from .runner import run, serve
@@ -31,4 +31,5 @@ __all__ = [
     "serve",
     "testing",
     "vad",
+    "worlds",
 ]

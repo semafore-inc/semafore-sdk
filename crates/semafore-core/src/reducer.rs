@@ -17,6 +17,7 @@ mod playback;
 mod resident;
 mod speech;
 mod types;
+mod world;
 
 use media::ImageRate;
 pub use media::{AudioTrack, ImageTrack, SpeechSignal};
@@ -52,6 +53,9 @@ pub struct SessionConfig {
     pub audio_output: Option<AudioOutputFormat>,
     /// How many reliable events are kept for `runtime.replay` (0 keeps none).
     pub replay_events: usize,
+    /// The world stream. Enabled when this is set and `world.stream` was negotiated; the
+    /// runtime sets it from its world model.
+    pub world: Option<semafore_protocol::WorldOutputFormat>,
 }
 
 impl SessionConfig {
@@ -67,6 +71,7 @@ impl SessionConfig {
             max_commands: 256,
             audio_output: None,
             replay_events: 256,
+            world: None,
         }
     }
 }
@@ -124,6 +129,8 @@ pub struct SessionReducer {
     evicted_through: u64,
     /// The transport is detached (resident grace); output is fenced until reattach.
     detached: bool,
+    /// The world stream, when negotiated.
+    world: Option<world::World>,
 }
 
 impl SessionReducer {
@@ -164,6 +171,15 @@ impl SessionReducer {
             retained: std::collections::VecDeque::new(),
             evicted_through: 0,
             detached: false,
+            world: cfg
+                .world
+                .as_ref()
+                .filter(|_| {
+                    cfg.features
+                        .iter()
+                        .any(|f| f == semafore_protocol::FEATURE_WORLD_STREAM)
+                })
+                .map(|_| world::World::new()),
             cfg,
         }
     }
@@ -204,6 +220,9 @@ impl SessionReducer {
     /// The `runtime.welcome` frame for the current attachment.
     pub fn welcome(&mut self, now_ms: u64) -> Vec<Effect> {
         self.send_welcome(now_ms);
+        if self.world.is_some() {
+            self.world_started();
+        }
         std::mem::take(&mut self.out)
     }
 
@@ -234,6 +253,8 @@ impl SessionReducer {
             Event::ActionStatus(s) => self.on_action_status(s),
             Event::Detach => self.on_detach(),
             Event::Attach { epoch } => self.on_attach(now_ms, epoch),
+            Event::WorldFailed { episode, reason } => self.on_world_failed(episode, reason),
+            Event::WorldClosed { reason } => self.on_world_closed(reason),
             Event::Speech { track_id, signal } => self.on_speech(&track_id, signal),
             Event::Utterance {
                 track_id,
@@ -342,6 +363,8 @@ impl SessionReducer {
             ClientMessage::TrackOpen(open) => self.on_track_open(open),
             ClientMessage::TrackClose(close) => self.on_track_close(&close.track_id),
             ClientMessage::ActionDecide(d) => self.on_decide(d.token),
+            ClientMessage::WorldAction(a) => self.on_world_action(a),
+            ClientMessage::WorldControl(c) => self.on_world_control(c),
         };
         if let Some(id) = command_id {
             self.ledger.complete(&id, result.clone());

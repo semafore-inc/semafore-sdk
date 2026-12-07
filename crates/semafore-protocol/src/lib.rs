@@ -12,8 +12,13 @@ use serde::{Deserialize, Serialize};
 
 pub mod binary;
 mod negotiate;
+mod world;
 
 pub use negotiate::{Supported, negotiate};
+pub use world::{
+    FEATURE_WORLD_STREAM, WorldAction, WorldCapabilities, WorldCodec, WorldControl,
+    WorldOutputFormat, WorldState, WorldStatus,
+};
 
 /// Protocol version spoken by this crate.
 pub const PROTOCOL_VERSION: &str = "1.0";
@@ -124,6 +129,10 @@ pub enum ClientMessage {
     TrackClose(TrackClose),
     #[serde(rename = "action.decide")]
     ActionDecide(ActionDecide),
+    #[serde(rename = "world.action")]
+    WorldAction(WorldAction),
+    #[serde(rename = "world.control")]
+    WorldControl(WorldControl),
 }
 
 /// Relays a decision the customer backend signed for a proposed action (see
@@ -313,6 +322,8 @@ pub enum ServerMessage {
     ActionProposed(ActionProposed),
     #[serde(rename = "action.status")]
     ActionStatus(ActionStatus),
+    #[serde(rename = "world.status")]
+    WorldStatus(WorldStatus),
 }
 
 impl ServerMessage {
@@ -331,6 +342,7 @@ impl ServerMessage {
             Self::InputSpeech(_) => "input.speech",
             Self::ActionProposed(_) => "action.proposed",
             Self::ActionStatus(_) => "action.status",
+            Self::WorldStatus(_) => "world.status",
         }
     }
 }
@@ -365,6 +377,9 @@ pub struct RuntimeWelcome {
     /// Format of spoken output, present when `audio.output` was negotiated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_output: Option<AudioOutputFormat>,
+    /// The world stream, present when `world.stream` was negotiated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world: Option<Box<WorldOutputFormat>>,
 }
 
 /// Format of the runtime's output audio frames.
@@ -631,6 +646,9 @@ pub enum ErrorCode {
     /// An `action.decide` was not negotiated, or its decision was malformed, unsigned by a
     /// known key, expired, or does not bind to a pending proposal.
     InvalidDecision,
+    /// A `world.action` or `world.control` was not negotiated, not supported by the model,
+    /// or an action did not increase `action_seq`.
+    InvalidWorldCommand,
     Internal,
 }
 

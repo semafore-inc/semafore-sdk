@@ -4,7 +4,9 @@ import {
   Camera,
   CameraTrack,
   decodeOutputAudio,
+  decodeWorldFrame,
   encodeAudioFrame,
+  encodeWorldFrame,
   encodeImageFrame,
   IMAGE_HEADER_LEN,
   LatencyMeter,
@@ -283,4 +285,31 @@ test("the onset detector fires once per loud run", () => {
   const quiet = new Float32Array(320);
   const fired = [loud, loud, loud, quiet, loud, loud, quiet, quiet, quiet, loud, loud].map((f) => d.push(f));
   assert.deepEqual(fired, [false, true, false, false, false, false, false, false, false, false, true]);
+});
+
+test("world frames use the runtime's 36-byte big-endian header", () => {
+  // The same bytes `semafore_protocol::binary::encode_world` produces.
+  const bytes = new Uint8Array([
+    4, 0, 0, 2, // kind, reserved, binary_id
+    0, 0, 0, 0, 0, 0, 0, 3, // episode
+    0, 0, 0, 0, 0, 1, 0x11, 0x70, // seq 70000
+    0, 0, 0, 0, 0, 0, 0, 9, // action_seq
+    0, 0, 0, 0, 0, 0, 0x11, 0xd7, // pts_ms 4567
+    1, 2, 3,
+  ]);
+  const f = decodeWorldFrame(bytes);
+  assert.deepEqual(
+    { ...f, data: [...f.data] },
+    { binaryId: 2, episode: 3, seq: 70000, actionSeq: 9, ptsMs: 4567, data: [1, 2, 3] },
+  );
+  assert.deepEqual(encodeWorldFrame(f), bytes);
+  const none = encodeWorldFrame({ ...f, actionSeq: undefined });
+  assert.equal(decodeWorldFrame(none).actionSeq, undefined);
+  assert.throws(() => decodeWorldFrame(bytes.subarray(0, 35)), ProtocolError);
+  const zero = bytes.slice();
+  zero.fill(0, 12, 20);
+  assert.throws(() => decodeWorldFrame(zero), ProtocolError);
+  const reserved = bytes.slice();
+  reserved[1] = 1;
+  assert.throws(() => decodeWorldFrame(reserved), ProtocolError);
 });

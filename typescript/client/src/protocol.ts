@@ -16,6 +16,7 @@ export const Feature = {
   videoInput: "video.input",
   actionProposal: "action.proposal",
   residentReattach: "resident.reattach",
+  worldStream: "world.stream",
 } as const;
 
 export type AudioCodec = "pcm_s16le" | "opus";
@@ -30,6 +31,34 @@ export interface AudioOutputFormat {
   channels: number;
 }
 
+/** How world frames are encoded (`world.stream`). `rgb24` is raw 8-bit RGB, row-major. */
+export type WorldCodec = "jpeg" | "png" | "webp" | "rgb24";
+
+/** The session's world stream, announced as `world` in `runtime.welcome`. */
+export interface WorldOutputFormat {
+  binary_id: number;
+  model: string;
+  codec: WorldCodec;
+  width: number;
+  height: number;
+  fps: number;
+  capabilities: {
+    reset: boolean;
+    pause: boolean;
+    text_prompt: boolean;
+    /** JSON Schema of an action's `value`, as the model documents it. */
+    action_schema: unknown;
+  };
+}
+
+export type WorldState = "running" | "paused" | "failed" | "closed";
+
+export interface WorldStatus {
+  episode: number;
+  state: WorldState;
+  reason?: string;
+}
+
 export interface Welcome {
   v: string;
   type: "runtime.welcome";
@@ -42,6 +71,7 @@ export interface Welcome {
     limits: Record<string, number>;
     command_window: { id: string };
     audio_output?: AudioOutputFormat;
+    world?: WorldOutputFormat;
     [key: string]: unknown;
   };
 }
@@ -131,7 +161,8 @@ export type ServerFrame =
   | Envelope<"action.proposed", ActionProposed>
   | Envelope<"action.status", ActionStatus>
   | Envelope<"observation.gap", Record<string, unknown>>
-  | Envelope<"runtime.snapshot", Record<string, unknown>>;
+  | Envelope<"runtime.snapshot", Record<string, unknown>>
+  | Envelope<"world.status", WorldStatus>;
 
 export interface Envelope<T extends string, P> {
   v: string;
@@ -156,6 +187,20 @@ export interface OutputAudio {
   data: Uint8Array;
 }
 
+/** One frame of the world stream (binary kind 4). */
+export interface WorldFrame {
+  binaryId: number;
+  episode: number;
+  /** Counts from 1 within the episode, including frames that were dropped. */
+  seq: number;
+  /** The newest `world.action` this frame reflects, if any. */
+  actionSeq: number | undefined;
+  /** Model time since the episode began. */
+  ptsMs: number;
+  /** One frame in the announced codec. */
+  data: Uint8Array;
+}
+
 export class ProtocolError extends Error {
   override name = "ProtocolError";
 }
@@ -168,6 +213,55 @@ const KIND_IMAGE = 3;
 /** Header length of a camera still frame. */
 export const IMAGE_HEADER_LEN = 16;
 const FLAG_LAST_IN_CHUNK = 1;
+const KIND_WORLD = 4;
+/** Header length of a world frame. */
+export const WORLD_HEADER_LEN = 36;
+
+/** The kind byte of a binary frame. */
+export function binaryKind(bytes: Uint8Array): number | undefined {
+  return bytes[0];
+}
+
+/** Parses a world frame (kind 4, 36-byte big-endian header). */
+export function decodeWorldFrame(bytes: Uint8Array): WorldFrame {
+  if (bytes.length < WORLD_HEADER_LEN) {
+    throw new ProtocolError("world frame shorter than its header");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint8(0) !== KIND_WORLD) {
+    throw new ProtocolError(`unknown binary frame kind ${view.getUint8(0)}`);
+  }
+  if (view.getUint8(1) !== 0) {
+    throw new ProtocolError("reserved byte must be 0");
+  }
+  const seq = safeNumber(view.getBigUint64(12));
+  if (seq === 0) {
+    throw new ProtocolError("sequence numbers start at 1");
+  }
+  const actionSeq = safeNumber(view.getBigUint64(20));
+  return {
+    binaryId: view.getUint16(2),
+    episode: safeNumber(view.getBigUint64(4)),
+    seq,
+    actionSeq: actionSeq === 0 ? undefined : actionSeq,
+    ptsMs: safeNumber(view.getBigUint64(28)),
+    data: bytes.subarray(WORLD_HEADER_LEN),
+  };
+}
+
+/** Builds a world frame (for tests and simulators). */
+export function encodeWorldFrame(frame: Omit<WorldFrame, "data"> & { data: Uint8Array }): Uint8Array {
+  const out = new Uint8Array(WORLD_HEADER_LEN + frame.data.length);
+  const view = new DataView(out.buffer);
+  view.setUint8(0, KIND_WORLD);
+  view.setUint16(2, frame.binaryId);
+  view.setBigUint64(4, BigInt(frame.episode));
+  view.setBigUint64(12, BigInt(frame.seq));
+  view.setBigUint64(20, BigInt(frame.actionSeq ?? 0));
+  view.setBigUint64(28, BigInt(frame.ptsMs));
+  out.set(frame.data, WORLD_HEADER_LEN);
+  return out;
+}
 
 /** Builds an input audio frame: kind 1, reserved 0, `binary_id`, track sequence (from 1). */
 export function encodeAudioFrame(binaryId: number, seq: number, payload: Uint8Array): Uint8Array {

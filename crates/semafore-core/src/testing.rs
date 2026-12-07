@@ -37,6 +37,8 @@ pub struct SessionOverrides {
     pub features: Option<Vec<String>>,
     /// Spoken-output format, used when `audio.output` is negotiated.
     pub audio_output: Option<semafore_protocol::AudioOutputFormat>,
+    /// World stream format, used when `world.stream` is negotiated.
+    pub world: Option<semafore_protocol::WorldOutputFormat>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -77,6 +79,9 @@ pub fn effect_kind(e: &Effect) -> &'static str {
         Effect::KeepImage { .. } => "keep_image",
         Effect::SendMedia(_) => "send_media",
         Effect::Decide { .. } => "decide",
+        Effect::WorldAction { .. } => "world_action",
+        Effect::WorldReset { .. } => "world_reset",
+        Effect::WorldPause { .. } => "world_pause",
     }
 }
 
@@ -104,6 +109,7 @@ pub fn run_transcript(t: &Transcript) -> Result<Run, String> {
         cfg.features = features.clone();
     }
     cfg.audio_output = t.session.audio_output.clone();
+    cfg.world = t.session.world.clone();
     let mut reducer = SessionReducer::new(cfg, 0);
     let mut checker = InvariantChecker::default();
     let mut run = Run::default();

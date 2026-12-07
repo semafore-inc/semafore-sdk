@@ -26,6 +26,10 @@ impl SessionReducer {
             limits: self.cfg.limits.clone(),
             command_window: self.ledger.window(now_ms),
             audio_output: self.audio_output.clone(),
+            world: self
+                .world
+                .as_ref()
+                .and(self.cfg.world.clone().map(Box::new)),
         });
         self.send(msg);
     }

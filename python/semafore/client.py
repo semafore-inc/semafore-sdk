@@ -96,6 +96,12 @@ class AgentConnection:
         #: Format of spoken replies (``binary_id``, ``codec``, ``sample_rate``, ``channels``)
         #: when ``audio.output`` was negotiated, else ``None``.
         self.audio_output: dict[str, Any] | None = payload.get("audio_output")
+        #: The world stream (``binary_id``, ``model``, ``codec``, ``width``, ``height``,
+        #: ``fps``, ``capabilities``) when ``world.stream`` was negotiated, else ``None``.
+        self.world: dict[str, Any] | None = payload.get("world")
+        #: The world episode frames must belong to; advanced by ``world.status``.
+        self.world_episode = 1
+        self._world_actions = itertools.count(1)
         self.generation = 0
         self._track_seq: dict[str, int] = {}
         self._commands = itertools.count(1)
@@ -208,6 +214,33 @@ class AgentConnection:
         """
         return self._command("action.decide", {"token": token})
 
+    def world_action(self, value: Any) -> int:
+        """Sends a control input to the world model (needs ``world.stream``).
+
+        The model samples the newest action at each frame. Returns its ``action_seq``, which
+        the frames that reflect it carry.
+        """
+        seq = next(self._world_actions)
+        self._frame("world.action", {"action_seq": seq, "value": value})
+        return seq
+
+    def world_reset(self, *, prompt: str | None = None, seed: int | None = None) -> str:
+        """Starts a new world episode; ``world.status`` announces it. Returns the command ID."""
+        payload: dict[str, Any] = {"op": "reset"}
+        if prompt is not None:
+            payload["prompt"] = prompt
+        if seed is not None:
+            payload["seed"] = seed
+        return self._command("world.control", payload)
+
+    def world_pause(self) -> str:
+        """Pauses the world stream. Returns the command ID."""
+        return self._command("world.control", {"op": "pause"})
+
+    def world_resume(self) -> str:
+        """Resumes the world stream. Returns the command ID."""
+        return self._command("world.control", {"op": "resume"})
+
     def ack_played(
         self, output_id: str, generation: int, start: int, end: int, *, confirm: bool = False
     ) -> str | None:
@@ -239,10 +272,21 @@ class AgentConnection:
         or ``opus`` (one Opus packet; empty on a final frame without audio) when the session
         negotiated ``audio.opus``. Audio frames are not ordered relative to JSON frames; match
         them by generation and chunk.
+
+        World frames arrive as ``{"type": "world.frame", "payload": {...}}`` with ``episode``,
+        ``seq``, ``action_seq`` (or ``None``), ``pts_ms`` and ``data``; frames of an episode
+        older than the newest ``world.status`` are skipped.
         """
-        raw = await self._client.recv()
-        if raw is None:
-            return None
+        while True:
+            raw = await self._client.recv()
+            if raw is None:
+                return None
+            if isinstance(raw, bytes) and raw[:1] == b"\x04" and self.world is not None:
+                frame = _world_frame(raw)
+                if frame["payload"]["episode"] < self.world_episode:
+                    continue
+                return frame
+            break
         if isinstance(raw, bytes):
             codec = (self.audio_output or {}).get("codec", "pcm_s16le")
             return _output_audio(raw, "opus" if codec == "opus" else "pcm")
@@ -252,6 +296,8 @@ class AgentConnection:
             self.generation = max(self.generation, payload.get("generation", 0))
         elif frame.get("type") == "output.invalidated":
             self.generation = max(self.generation, payload.get("next_generation", 0))
+        elif frame.get("type") == "world.status":
+            self.world_episode = max(self.world_episode, payload.get("episode", 1))
         return frame
 
     async def __aiter__(self) -> AsyncIterator[dict[str, Any]]:
@@ -283,6 +329,21 @@ class AgentConnection:
     async def __aexit__(self, *_: object) -> None:
         """Closes the connection."""
         self.close()
+
+
+def _world_frame(raw: bytes) -> dict[str, Any]:
+    binary_id, episode, seq, action_seq, pts_ms, data = _native.decode_world_frame(raw)
+    return {
+        "type": "world.frame",
+        "payload": {
+            "binary_id": binary_id,
+            "episode": episode,
+            "seq": seq,
+            "action_seq": action_seq,
+            "pts_ms": pts_ms,
+            "data": data,
+        },
+    }
 
 
 def _output_audio(raw: bytes, key: str) -> dict[str, Any]:

@@ -21,9 +21,11 @@ use futures_util::{SinkExt, StreamExt};
 use semafore_core::protocol::{
     AudioCodec, AudioOutputFormat, FEATURE_ACTION_PROPOSAL, FEATURE_AUDIO_INPUT,
     FEATURE_AUDIO_OPUS, FEATURE_AUDIO_OUTPUT, FEATURE_PLAYBACK_ACK, FEATURE_RESIDENT_REATTACH,
-    FEATURE_VIDEO_INPUT, OPUS_SAMPLE_RATES, PROTOCOL_VERSION, Supported,
+    FEATURE_VIDEO_INPUT, FEATURE_WORLD_STREAM, OPUS_SAMPLE_RATES, PROTOCOL_VERSION, Supported,
+    WorldOutputFormat,
 };
 use semafore_core::reducer::SessionConfig;
+use semafore_models::world::WorldModel;
 use semafore_models::{ChatModel, RealtimeModel, SpeechModel};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,6 +47,8 @@ pub struct Runtime {
     pub speech: Option<Arc<dyn SpeechModel>>,
     /// Answers every turn when set (realtime duplex). Set with [`Runtime::with_realtime`].
     pub realtime: Option<Arc<dyn RealtimeModel>>,
+    /// Streams frames when a client negotiates `world.stream`. Set with [`Runtime::with_world`].
+    pub world: Option<Arc<dyn WorldModel>>,
     pub supported: Supported,
     /// Deployed revision, reported in `runtime.welcome`.
     pub revision: Option<String>,
@@ -65,6 +69,7 @@ impl Runtime {
             hooks,
             speech: None,
             realtime: None,
+            world: None,
             supported: Supported {
                 versions: vec![PROTOCOL_VERSION.to_owned()],
                 features: options
@@ -115,6 +120,32 @@ impl Runtime {
     pub fn with_realtime(mut self, realtime: Arc<dyn RealtimeModel>) -> Self {
         self.realtime = Some(realtime);
         self.offer_audio_output()
+    }
+
+    /// Streams `world` to clients that negotiate `world.stream`, which it offers. Its first
+    /// episode starts from `options.world_setup`.
+    pub fn with_world(mut self, world: Arc<dyn WorldModel>) -> Self {
+        self.world = Some(world);
+        if !self
+            .supported
+            .features
+            .iter()
+            .any(|f| f == FEATURE_WORLD_STREAM)
+        {
+            self.supported
+                .features
+                .push(FEATURE_WORLD_STREAM.to_owned());
+        }
+        self
+    }
+
+    /// The world stream a session announces when it negotiated `world.stream`.
+    pub(crate) fn world_output(&self, features: &[String]) -> Option<WorldOutputFormat> {
+        let world = self.world.as_ref()?;
+        features
+            .iter()
+            .any(|f| f == FEATURE_WORLD_STREAM)
+            .then(|| crate::world::output_format(world.as_ref()))
     }
 
     /// Lets the agent's declared actions ([`AgentHooks::actions`]) be proposed, confirmed and
@@ -308,6 +339,10 @@ impl LinkTx for WsTx {
     }
 
     async fn send_audio(&mut self, frame: Vec<u8>) -> bool {
+        self.0.send(Message::Binary(frame.into())).await.is_ok()
+    }
+
+    async fn send_binary(&mut self, frame: Vec<u8>) -> bool {
         self.0.send(Message::Binary(frame.into())).await.is_ok()
     }
 

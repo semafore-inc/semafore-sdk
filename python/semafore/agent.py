@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from . import _native
 from . import actions as _actions
+from . import worlds as _worlds
 from ._schema import parameters_schema
 from .models import Model, Realtime, Speech
 from .provider import Transcriber
@@ -259,6 +260,7 @@ class Agent:
         realtime: Realtime | None = None,
         transcriber: Transcriber | None = None,
         action_store: _actions.ActionStore | None = None,
+        world: _worlds.World | _worlds.WorldProvider | None = None,
     ) -> None:
         """Creates an agent; register tools, handlers and tasks before running it.
 
@@ -276,6 +278,9 @@ class Agent:
 
         ``action_store`` records durable actions (see :meth:`action`); an agent with actions
         needs one.
+
+        ``world`` streams a world model to clients that negotiate ``world.stream`` (see
+        :mod:`semafore.worlds`); they steer it with actions while the conversation goes on.
         """
         if realtime is not None and speech is not None:
             raise ValueError("give either speech or realtime: a realtime model speaks itself")
@@ -285,6 +290,7 @@ class Agent:
         self.speech = speech
         self.vad = vad
         self.realtime = realtime
+        self.world = _worlds.World(world) if isinstance(world, _worlds.WorldProvider) else world
         self._tools: dict[str, _Tool] = {}
         self._actions: dict[str, _actions.Action] = {}
         self.action_store = action_store
@@ -441,6 +447,7 @@ class Agent:
             self.realtime._native if self.realtime is not None else None,
             actions,
             store,
+            self.world._bind(loop) if self.world is not None else None,
         )
 
     async def _transcribe(

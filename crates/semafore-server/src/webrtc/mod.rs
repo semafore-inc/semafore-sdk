@@ -366,6 +366,15 @@ impl LinkTx for PeerTx {
         self.commands.send(cmd).await.is_ok()
     }
 
+    async fn send_binary(&mut self, frame: Vec<u8>) -> bool {
+        let cmd = Command::Data {
+            peer: self.peer,
+            binary: true,
+            data: frame,
+        };
+        self.commands.send(cmd).await.is_ok()
+    }
+
     async fn close(&mut self, code: u16, reason: &'static str) {
         let _ = self.commands.send(Command::Close { peer: self.peer }).await;
         let _ = self.sink.send(close(code, reason)).await;

@@ -16,6 +16,7 @@ mod resident;
 mod speech;
 #[cfg(feature = "webrtc")]
 pub mod webrtc;
+mod world;
 mod ws;
 
 pub use actions::{ActionSpec, Actions, status_of};
@@ -29,6 +30,7 @@ pub use hooks::{AgentHooks, Change, NoHooks, SessionError, SessionHandle, TaskRu
 pub use images::{Image, ImagePacket, ImageStore};
 pub use resident::{RESIDENT_CONTROL_PATH, RESIDENT_GRACE, ResidentCommand};
 pub use speech::SpeechOptions;
+pub use world::WORLD_BINARY_ID;
 pub use ws::{
     OUTPUT_AUDIO_BINARY_ID, RESIDENT_EPOCH_HEADER, RESIDENT_SESSION_HEADER, Runtime, router, serve,
 };

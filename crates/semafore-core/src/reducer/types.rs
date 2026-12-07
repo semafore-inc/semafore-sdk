@@ -145,6 +145,15 @@ pub enum Event {
     ActionProposed(ActionProposed),
     /// A durable action changed state.
     ActionStatus(ActionStatus),
+    /// The world model reported that `episode` failed (`world.stream`).
+    WorldFailed {
+        episode: u64,
+        reason: String,
+    },
+    /// The world model closed for the rest of the session.
+    WorldClosed {
+        reason: String,
+    },
     /// Media frames `from_seq..=to_seq` of a track never reached processing.
     MediaGap {
         track_id: String,
@@ -198,4 +207,14 @@ pub enum Effect {
     /// Verify a relayed backend decision and apply it to the action store
     /// (`action.decide`). Its outcome returns as [`Event::ActionStatus`] or `runtime.error`.
     Decide { token: String },
+    /// Hand the newest control input to the world model (latest wins).
+    WorldAction { seq: u64, value: Value },
+    /// Start world episode `episode`; frames of older episodes are no longer sent.
+    WorldReset {
+        episode: u64,
+        prompt: Option<String>,
+        seed: Option<u64>,
+    },
+    /// Pause or resume the world stream.
+    WorldPause { paused: bool },
 }

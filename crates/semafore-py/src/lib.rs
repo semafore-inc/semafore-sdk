@@ -11,6 +11,7 @@ mod hooks;
 mod provider;
 mod sim;
 mod store_backend;
+mod world;
 
 use hooks::PyHooks;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -467,6 +468,7 @@ pub struct PyAgentSpec {
     model: Arc<dyn ChatModel>,
     speech: Option<Arc<dyn SpeechModel>>,
     realtime: Option<(Arc<dyn RealtimeModel>, Option<String>)>,
+    world: Option<Arc<dyn semafore_models::world::WorldModel>>,
     vad: Option<semafore_media::silero::SileroModel>,
     hooks: Arc<PyHooks>,
     revision: Option<String>,
@@ -479,7 +481,7 @@ impl PyAgentSpec {
     /// `tools_json` is a list of `{"name", "description", "parameters"}`; `actions_json` lists
     /// durable actions (`_execute_action` / `_readback_action`), recorded in `action_store`.
     #[new]
-    #[pyo3(signature = (model, agent, event_loop, system_prompt, tools_json, watched, revision=None, transcriber=false, speech=None, vad=None, realtime=None, actions_json="[]".to_owned(), action_store=None))]
+    #[pyo3(signature = (model, agent, event_loop, system_prompt, tools_json, watched, revision=None, transcriber=false, speech=None, vad=None, realtime=None, actions_json="[]".to_owned(), action_store=None, world=None))]
     // Mirrors the keyword call in `Agent._spec`; a wrapper struct would only move the list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -496,6 +498,7 @@ impl PyAgentSpec {
         realtime: Option<&PyRealtime>,
         actions_json: String,
         action_store: Option<Py<actions::PyActionStore>>,
+        world: Option<&world::PyWorld>,
     ) -> PyResult<Self> {
         let tools = serde_json::from_str(&tools_json).map_err(value_err)?;
         let specs = actions::parse_specs(&actions_json).map_err(value_err)?;
@@ -515,6 +518,7 @@ impl PyAgentSpec {
             model: model.inner.clone(),
             speech: speech.map(|s| s.inner.clone()),
             realtime: realtime.map(|r| (r.inner.clone(), r.voice.clone())),
+            world: world.map(|w| w.inner.clone()),
             vad: vad.map(|v| v.silero.clone()),
             hooks: Arc::new(hooks),
             revision,
@@ -583,6 +587,9 @@ impl PyServer {
             if voice.is_some() {
                 runtime.options.speech.voice = voice.clone();
             }
+        }
+        if let Some(world) = &spec.world {
+            runtime = runtime.with_world(world.clone());
         }
         if let Some(silero) = &spec.vad {
             runtime.options.audio = runtime.options.audio.clone().with_silero(silero.clone());
@@ -672,6 +679,32 @@ fn decode_output_audio<'py>(
     ))
 }
 
+/// Parses a world frame: `(binary_id, episode, seq, action_seq or None, pts_ms, payload)`.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn decode_world_frame<'py>(
+    py: Python<'py>,
+    frame: &[u8],
+) -> PyResult<(
+    u16,
+    u64,
+    u64,
+    Option<u64>,
+    u64,
+    Bound<'py, pyo3::types::PyBytes>,
+)> {
+    let f = semafore_core::protocol::binary::decode_world(frame).map_err(value_err)?;
+    let payload = pyo3::types::PyBytes::new(py, f.payload);
+    Ok((
+        f.binary_id,
+        f.episode,
+        f.seq,
+        f.action_seq,
+        f.pts_ms,
+        payload,
+    ))
+}
+
 /// Runs a conformance transcript against the kernel. Returns a JSON report:
 /// `{"name", "ok", "error", "frames"}`.
 #[pyfunction]
@@ -695,6 +728,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyModel>()?;
     m.add_class::<PySpeech>()?;
     m.add_class::<PyRealtime>()?;
+    m.add_class::<world::PyWorld>()?;
+    m.add_class::<world::PyWorldStream>()?;
     m.add_class::<PyVad>()?;
     m.add_class::<provider::PySink>()?;
     m.add_class::<PySession>()?;
@@ -710,6 +745,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode_audio_frame, m)?)?;
     m.add_function(wrap_pyfunction!(encode_image_frame, m)?)?;
     m.add_function(wrap_pyfunction!(decode_output_audio, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_world_frame, m)?)?;
     m.add_class::<sim::PySimClock>()?;
     m.add_function(wrap_pyfunction!(sim::simulate, m)?)?;
     Ok(())

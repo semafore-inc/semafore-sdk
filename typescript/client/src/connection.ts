@@ -3,7 +3,9 @@
 import {
   type AudioCodec,
   type AudioOutputFormat,
+  binaryKind,
   decodeOutputAudio,
+  decodeWorldFrame,
   encodeAudioFrame,
   encodeImageFrame,
   Feature,
@@ -16,6 +18,8 @@ import {
   type RuntimeErrorPayload,
   type ServerFrame,
   type Welcome,
+  type WorldFrame,
+  type WorldOutputFormat,
 } from "./protocol.ts";
 
 /** A JSON frame from the runtime, or a decoded spoken-reply frame. */
@@ -159,6 +163,17 @@ export class AgentConnection implements AsyncIterable<Frame> {
   readonly audioOutput: AudioOutputFormat | undefined;
   /** Highest output generation seen; {@link interrupt} targets it by default. */
   generation = 0;
+  /** The world stream when `world.stream` was negotiated. */
+  readonly world: WorldOutputFormat | undefined;
+  /** The world episode frames must belong to; advanced by `world.status`. */
+  worldEpisode = 1;
+  /** The newest world frame received, whether or not {@link onWorldFrame} is set. */
+  latestWorldFrame: WorldFrame | undefined;
+  /**
+   * Called for each world frame of the current episode. World frames never enter the frame
+   * iterator: a stream at 30 fps would outrun any reader, so only the newest one matters.
+   */
+  onWorldFrame: ((frame: WorldFrame) => void) | undefined;
 
   #ws: WebSocket;
   #commandWindow: string;
@@ -170,6 +185,7 @@ export class AgentConnection implements AsyncIterable<Frame> {
   #waiters: Array<(frame: Frame | null) => void> = [];
   #closed = false;
   #closeReason: string | undefined;
+  #worldActions = 0;
 
   /** Use {@link connectAgent}. */
   constructor(ws: WebSocket, welcome: Welcome) {
@@ -180,6 +196,7 @@ export class AgentConnection implements AsyncIterable<Frame> {
     this.features = welcome.payload.features ?? [];
     this.limits = welcome.payload.limits ?? {};
     this.audioOutput = welcome.payload.audio_output;
+    this.world = welcome.payload.world;
     this.#commandWindow = welcome.payload.command_window.id;
     ws.onmessage = (ev: MessageEvent) => this.#onMessage(ev.data);
     ws.onclose = (ev: CloseEvent) => this.#onClose(ev.reason || `closed (${ev.code})`);
@@ -234,6 +251,35 @@ export class AgentConnection implements AsyncIterable<Frame> {
    */
   decide(token: string): string {
     return this._command("action.decide", { token });
+  }
+
+  /**
+   * Sends a control input to the world model (needs `world.stream`). The model samples the
+   * newest one at each frame, so sending faster than its frame rate only drops older ones.
+   * Returns the action's `action_seq`, which frames that reflect it carry as `actionSeq`.
+   */
+  worldAction(value: unknown): number {
+    this.#worldActions += 1;
+    this.#frame("world.action", { action_seq: this.#worldActions, value });
+    return this.#worldActions;
+  }
+
+  /**
+   * Starts a new world episode (when the model supports reset). Returns the command ID; the
+   * new episode is announced by `world.status`, after which older frames are dropped here.
+   */
+  worldReset(opts: { prompt?: string; seed?: number } = {}): string {
+    return this._command("world.control", { op: "reset", ...opts });
+  }
+
+  /** Pauses the world stream. Returns the command ID. */
+  worldPause(): string {
+    return this._command("world.control", { op: "pause" });
+  }
+
+  /** Resumes the world stream. Returns the command ID. */
+  worldResume(): string {
+    return this._command("world.control", { op: "resume" });
   }
 
   /**
@@ -377,6 +423,13 @@ export class AgentConnection implements AsyncIterable<Frame> {
   }
 
   #onMessage(data: unknown): void {
+    if (this.world !== undefined && typeof data !== "string") {
+      const bytes = asBytes(data);
+      if (bytes !== undefined && binaryKind(bytes) === 4) {
+        this.#onWorldFrame(bytes);
+        return;
+      }
+    }
     let frame: Frame;
     try {
       frame = parseFrame(data, this.audioOutput?.binary_id);
@@ -389,6 +442,8 @@ export class AgentConnection implements AsyncIterable<Frame> {
       this.generation = Math.max(this.generation, frame.payload.generation);
     } else if (frame.type === "output.invalidated") {
       this.generation = Math.max(this.generation, frame.payload.next_generation);
+    } else if (frame.type === "world.status") {
+      this.worldEpisode = Math.max(this.worldEpisode, frame.payload.episode);
     }
     const waiter = this.#waiters.shift();
     if (waiter) {
@@ -396,6 +451,24 @@ export class AgentConnection implements AsyncIterable<Frame> {
     } else {
       this.#queue.push(frame);
     }
+  }
+
+  #onWorldFrame(bytes: Uint8Array): void {
+    let frame: WorldFrame;
+    try {
+      frame = decodeWorldFrame(bytes);
+    } catch (e) {
+      this.#onClose(`invalid world frame from the runtime: ${(e as Error).message}`);
+      this.#ws.close(1002);
+      return;
+    }
+    // Frames in flight when a reset was accepted belong to the older episode.
+    if (frame.binaryId !== this.world?.binary_id || frame.episode < this.worldEpisode) {
+      return;
+    }
+    this.worldEpisode = frame.episode;
+    this.latestWorldFrame = frame;
+    this.onWorldFrame?.(frame);
   }
 
   #onClose(reason: string): void {
@@ -418,9 +491,7 @@ function parseFrame(data: unknown, outputBinaryId: number | undefined): Frame {
     }
     return value as Frame;
   }
-  const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data)
-    ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-    : undefined;
+  const bytes = asBytes(data);
   if (bytes === undefined) {
     throw new ProtocolError("unsupported message data");
   }
@@ -429,6 +500,13 @@ function parseFrame(data: unknown, outputBinaryId: number | undefined): Frame {
     throw new ProtocolError(`audio for unknown binary_id ${audio.binaryId}`);
   }
   return { type: "output.audio", payload: audio };
+}
+
+function asBytes(data: unknown): Uint8Array | undefined {
+  if (data instanceof ArrayBuffer) {
+    return new Uint8Array(data);
+  }
+  return ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : undefined;
 }
 
 /**

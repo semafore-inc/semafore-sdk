@@ -51,6 +51,8 @@ pub(crate) trait LinkTx: Send {
     fn send_text(&mut self, text: String) -> impl Future<Output = bool> + Send;
     /// An output audio frame ([`binary::OutputAudioFrame`]).
     fn send_audio(&mut self, frame: Vec<u8>) -> impl Future<Output = bool> + Send;
+    /// Any other binary frame for the client (world frames), sent as is.
+    fn send_binary(&mut self, frame: Vec<u8>) -> impl Future<Output = bool> + Send;
     fn close(&mut self, code: u16, reason: &'static str) -> impl Future<Output = ()> + Send;
 }
 
@@ -187,6 +189,7 @@ fn start(
     opts.config.attachment_epoch = epoch;
     opts.config.version = version;
     opts.config.audio_output = rt.audio_output(&features);
+    opts.config.world = rt.world_output(&features);
     opts.config.features = features;
     opts.config.revision = rt.revision.clone();
     let has = |name: &str| opts.config.features.iter().any(|f| f == name);
@@ -200,6 +203,7 @@ fn start(
         chat: rt.model.clone(),
         speech: rt.speech.clone(),
         realtime: rt.realtime.clone(),
+        world: rt.world.clone(),
     };
     (
         start_session_with_models(opts, models, rt.hooks.clone()),
@@ -233,6 +237,11 @@ async fn pump(
             }
             Some(audio) = session.media_out.recv() => {
                 if !tx.send_audio(audio).await {
+                    return false;
+                }
+            }
+            Some(frame) = session.world_out.recv() => {
+                if !tx.send_binary(frame).await {
                     return false;
                 }
             }

@@ -57,6 +57,8 @@ pub struct SessionOptions {
     pub duplex: DuplexOptions,
     /// Durable actions (with `action.proposal`); set by [`crate::Runtime::with_actions`].
     pub actions: Option<Arc<Actions>>,
+    /// How the world model's first episode starts (with `world.stream`).
+    pub world_setup: semafore_models::world::WorldSetup,
 }
 
 impl SessionOptions {
@@ -73,6 +75,7 @@ impl SessionOptions {
             speech: SpeechOptions::default(),
             duplex: DuplexOptions::default(),
             actions: None,
+            world_setup: semafore_models::world::WorldSetup::default(),
         }
     }
 }
@@ -100,6 +103,9 @@ pub struct Session {
     /// Binary output audio frames for the client come out here (with `audio.output`). They are
     /// not ordered with respect to `frames`; each frame's header names its generation and chunk.
     pub media_out: mpsc::Receiver<Vec<u8>>,
+    /// Binary world frames for the client come out here (with `world.stream`). The producer
+    /// never waits: read promptly or frames are dropped.
+    pub world_out: mpsc::Receiver<Vec<u8>>,
     pub handle: SessionHandle,
     pub task: JoinHandle<SessionExit>,
     shutdown: CancellationToken,
@@ -138,6 +144,7 @@ pub fn start_session_with_speech(
         chat: model,
         speech,
         realtime: None,
+        world: None,
     };
     start_session_with_models(opts, models, hooks)
 }
@@ -152,6 +159,8 @@ pub struct SessionModels {
     /// Hears utterances and speaks replies itself; when set it answers every turn, and the
     /// transcriber and speech model are not used.
     pub realtime: Option<Arc<dyn RealtimeModel>>,
+    /// Streams frames to the client when `world.stream` is negotiated.
+    pub world: Option<Arc<dyn semafore_models::world::WorldModel>>,
 }
 
 /// Starts a session with the given models.
@@ -164,6 +173,7 @@ pub fn start_session_with_models(
         chat: model,
         speech,
         realtime,
+        world,
     } = models;
     let speech = speech.filter(|_| realtime.is_none());
     let (events_tx, events_rx) = mpsc::channel(opts.inbox_capacity);
@@ -171,6 +181,7 @@ pub fn start_session_with_models(
     let (frames_tx, frames_rx) = mpsc::channel(opts.outbound_capacity);
     let (media_tx, media_rx) = mpsc::channel(opts.audio.queue.max(1));
     let (images_tx, images_rx) = mpsc::channel(IMAGE_QUEUE);
+    let (world_out_tx, world_out_rx) = mpsc::channel(crate::world::WORLD_OUT_QUEUE);
     let context = Arc::new(RwLock::new(BTreeMap::new()));
     let depth = opts.config.limits.max_pending_visual_samples as usize;
     let images = Arc::new(RwLock::new(ImageStore::new(depth)));
@@ -248,6 +259,17 @@ pub fn start_session_with_models(
         }
         None => (None, None),
     };
+    // The world runs only when the reducer has a stream (negotiated, with a format).
+    let world = match world {
+        Some(w) if reducer.world_state().is_some() => Some(crate::world::spawn(
+            w,
+            opts.world_setup.clone(),
+            world_out_tx,
+            events_tx.clone(),
+            root.clone(),
+        )),
+        _ => None,
+    };
     let driver = Driver {
         tools: hooks.tools(),
         watched: hooks.watched(),
@@ -279,6 +301,7 @@ pub fn start_session_with_models(
         playout,
         duplex,
         actions,
+        world,
         opts,
     };
     let task = tokio::spawn(driver.run(events_rx, media_rx, images_rx, rt_events));
@@ -288,6 +311,7 @@ pub fn start_session_with_models(
         media: media_tx,
         images: images_tx,
         media_out: media_out_rx,
+        world_out: world_out_rx,
         handle,
         task,
         shutdown: root,
@@ -366,6 +390,8 @@ struct Driver {
     duplex: Option<Duplex>,
     /// Durable actions, when the runtime has a store and the agent declares actions.
     actions: Option<Arc<SessionActions>>,
+    /// The world stream (with `world.stream`).
+    world: Option<crate::world::WorldLink>,
     tools: Vec<ToolSpec>,
     watched: Vec<String>,
     system_prompt: String,
@@ -586,6 +612,29 @@ impl Driver {
                     if let Some(image) = self.pending_images.take(&track_id, seq) {
                         self.stream_to_duplex(&image);
                         self.images().keep(image);
+                    }
+                }
+                Effect::WorldAction { seq, value } => {
+                    if let Some(w) = &self.world {
+                        w.action(seq, value);
+                    }
+                }
+                Effect::WorldReset {
+                    episode,
+                    prompt,
+                    seed,
+                } => {
+                    if let Some(w) = &self.world {
+                        let _ = w.commands.send(crate::world::WorldCommand::Reset {
+                            episode,
+                            prompt,
+                            seed,
+                        });
+                    }
+                }
+                Effect::WorldPause { paused } => {
+                    if let Some(w) = &self.world {
+                        let _ = w.commands.send(crate::world::WorldCommand::Pause(paused));
                     }
                 }
                 Effect::Decide { token } => match &self.actions {
