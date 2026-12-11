@@ -86,3 +86,14 @@ it builds and tests every artifact and stops before the publish jobs.
   to building from the sdist (needs Rust and cmake).
 - Hosted evidence for "production ready" (docs/context/PAID_RUN_BACKLOG.md in the platform
   monorepo): that is separate from publishing.
+
+## First release correction (2026-12-11)
+
+The immutable `v0.1.0` source/tag was blocked before publication by the dependency audit
+(Serde1.0.229 family yanked; serde_json1.0.154 advisories RUSTSEC-2026-0649/0650/0659) and
+unsupported `macos-14` runner configuration. It is retained as failed release evidence.
+The corrected candidate is0.1.1: Serde minimum1.0.230, JSON minimum1.0.157, matching lockfile,
+and native macOS15 ARM/Intel runners (`macos-15`, `macos-15-intel`). Both macOS targets now
+install/test their wheel and kernel on the matching architecture. No audit ignore or check
+removal is used. Release wheel/kernel builds explicitly use `--locked`. The user's explicit release approval remains recorded; publication still
+requires successful exact-source CI and the configured reviewer gate.

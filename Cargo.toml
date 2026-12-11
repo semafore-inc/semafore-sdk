@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/semafore-inc/semafore-sdk"
@@ -22,14 +22,14 @@ categories = ["multimedia", "network-programming", "asynchronous"]
 rust-version = "1.89"
 
 [workspace.dependencies]
-semafore-protocol = { path = "crates/semafore-protocol", version = "0.1.0" }
-semafore-core = { path = "crates/semafore-core", version = "0.1.0" }
-semafore-models = { path = "crates/semafore-models", version = "0.1.0" }
-semafore-server = { path = "crates/semafore-server", version = "0.1.0" }
-semafore-media = { path = "crates/semafore-media", version = "0.1.0" }
-semafore-actions = { path = "crates/semafore-actions", version = "0.1.0" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+semafore-protocol = { path = "crates/semafore-protocol", version = "0.1.1" }
+semafore-core = { path = "crates/semafore-core", version = "0.1.1" }
+semafore-models = { path = "crates/semafore-models", version = "0.1.1" }
+semafore-server = { path = "crates/semafore-server", version = "0.1.1" }
+semafore-media = { path = "crates/semafore-media", version = "0.1.1" }
+semafore-actions = { path = "crates/semafore-actions", version = "0.1.1" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 schemars = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }

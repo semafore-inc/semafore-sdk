@@ -50,8 +50,8 @@ jobs:
         include:
           - { name: linux-x86_64, runner: ubuntu-latest, target: x86_64, manylinux: "2_28", test: true }
           - { name: linux-aarch64, runner: ubuntu-24.04-arm, target: aarch64, manylinux: "2_28", test: true }
-          - { name: macos-arm64, runner: macos-14, target: aarch64-apple-darwin, manylinux: "", test: true }
-          - { name: macos-x86_64, runner: macos-14, target: x86_64-apple-darwin, manylinux: "", test: false }
+          - { name: macos-arm64, runner: macos-15, target: aarch64-apple-darwin, manylinux: "", test: true }
+          - { name: macos-x86_64, runner: macos-15-intel, target: x86_64-apple-darwin, manylinux: "", test: true }
           - { name: windows-x64, runner: windows-latest, target: x64, manylinux: "", test: true }
     runs-on: ${{ matrix.runner }}
     steps:
@@ -65,7 +65,7 @@ jobs:
           working-directory: python
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux || 'auto' }}
-          args: --release --out dist
+          args: --locked --release --out dist
           # libopus builds with cmake; manylinux_2_28 is AlmaLinux 8.
           before-script-linux: dnf install -y cmake || yum install -y cmake
       - name: Install the wheel and run every conformance transcript
@@ -121,7 +121,7 @@ jobs:
           node-version: "24"
       - name: Build, stage and test the kernel package
         run: |
-          cargo build --release -p semafore-node --target ${{ matrix.target }}
+          cargo build --locked --release -p semafore-node --target ${{ matrix.target }}
           node typescript/runtime/scripts/platform-packages.mjs stage ${{ matrix.suffix }} target/${{ matrix.target }}/release/libsemafore_node.so npm-out
           SEMAFORE_NODE_BINDING=$PWD/npm-out/${{ matrix.suffix }}/semafore.node node typescript/runtime/scripts/smoke.mjs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -136,8 +136,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { suffix: darwin-arm64, runner: macos-14, target: aarch64-apple-darwin, lib: libsemafore_node.dylib, test: true }
-          - { suffix: darwin-x64, runner: macos-14, target: x86_64-apple-darwin, lib: libsemafore_node.dylib, test: false }
+          - { suffix: darwin-arm64, runner: macos-15, target: aarch64-apple-darwin, lib: libsemafore_node.dylib, test: true }
+          - { suffix: darwin-x64, runner: macos-15-intel, target: x86_64-apple-darwin, lib: libsemafore_node.dylib, test: true }
           - { suffix: win32-x64-msvc, runner: windows-latest, target: x86_64-pc-windows-msvc, lib: semafore_node.dll, test: true }
     runs-on: ${{ matrix.runner }}
     defaults:
@@ -151,7 +151,7 @@ jobs:
       - name: Build and stage the kernel package
         run: |
           rustup target add ${{ matrix.target }}
-          cargo build --release -p semafore-node --target ${{ matrix.target }}
+          cargo build --locked --release -p semafore-node --target ${{ matrix.target }}
           node typescript/runtime/scripts/platform-packages.mjs stage ${{ matrix.suffix }} target/${{ matrix.target }}/release/${{ matrix.lib }} npm-out
       - name: Load it and run every conformance transcript
         if: matrix.test

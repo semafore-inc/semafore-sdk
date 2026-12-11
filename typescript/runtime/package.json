@@ -1,6 +1,6 @@
 {
   "name": "@semafore-inc/runtime",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Realtime agents in TypeScript on the Semafore Rust kernel: tools, change handlers and fenced tasks.",
   "license": "Apache-2.0",
   "repository": {
