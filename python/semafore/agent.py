@@ -15,7 +15,7 @@ from . import actions as _actions
 from . import worlds as _worlds
 from ._schema import parameters_schema
 from .models import Model, Realtime, Speech
-from .provider import Transcriber
+from .provider import ProviderContext, Transcriber
 from .vad import Vad
 
 __all__ = ["Agent", "Change", "Context", "Image", "Models", "TaskContext", "Utterance"]
@@ -40,6 +40,7 @@ class Utterance:
     sample_rate: int
     start: float
     end: float
+    context: ProviderContext | None = None
 
     @property
     def duration(self) -> float:
@@ -168,6 +169,21 @@ class Context:
         return self._session.session_id
 
     @property
+    def request_context(self) -> ProviderContext:
+        """Attribution from this native handle, for explicit model calls in handlers/tasks."""
+        value = ProviderContext.from_mapping(json.loads(self._session.request_context))
+        assert value is not None
+        return value
+
+    def publish(self, topic: str, data: Any) -> None:
+        """Enqueues an explicit ``app.event``; requires negotiated ``app.events``.
+
+        Raises on invalid topic/size, a full inbox or a closed session. Publication uses
+        the native sequence/replay path. Private committed context is never broadcast.
+        """
+        self._session.publish(topic, json.dumps(data))
+
+    @property
     def models(self) -> Models:
         """Models available to this agent."""
         return self._agent.models
@@ -238,6 +254,14 @@ class TaskContext(Context):
         if self._result is not None:
             raise RuntimeError("a task commits at most one result")
         self._result = (key, value)
+
+    def publish(self, topic: str, data: Any) -> None:
+        """Publishes only while this native task/deadline/turn/dependencies remain current.
+
+        Fencing is checked when the reducer processes the publication, not when Python
+        checks a flag. It does not promise that the task will subsequently complete.
+        """
+        self._session.publish(topic, json.dumps(data), self.task_id)
 
 
 class Agent:
@@ -461,7 +485,14 @@ class Agent:
     ) -> str:
         if self._transcriber is None:
             return json.dumps(None)
-        utterance = Utterance(track_id, pcm, sample_rate, start_us / 1e6, end_us / 1e6)
+        utterance = Utterance(
+            track_id,
+            pcm,
+            sample_rate,
+            start_us / 1e6,
+            end_us / 1e6,
+            Context(self, session).request_context,
+        )
         try:
             text = await self._transcriber(Context(self, session), utterance)
         except Exception:

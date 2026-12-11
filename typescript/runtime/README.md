@@ -64,3 +64,12 @@ npm test
 
 A source build beside the package takes precedence over the prebuilt one, and
 `SEMAFORE_NODE_BINDING` over both.
+
+## Explicit application events
+
+When the client negotiates `app.events`, `ctx.publish("state.changed", { count: 1 })` enqueues a
+bounded reliable event. Private context is never broadcast. Topics and JSON/full-frame limits
+are enforced by the native reducer; a full/closed inbox or invalid/unnegotiated publication throws.
+`TaskContext.publish` checks native task/dependency/deadline/turn fences at publication. Events
+use normal session sequence/replay and backpressure. `ctx.requestContext` identifies the native
+session and, for responsive tool calls, generation/output. It is attribution, never authorization.

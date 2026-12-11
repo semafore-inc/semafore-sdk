@@ -291,3 +291,27 @@ test("an interrupt aborts the signal of a tool call in flight", async () => {
     }
   });
 });
+
+test("application events explicitly publish bounded public state with native session attribution", async () => {
+  const agent = new Agent("events", models.echo());
+  const ids: string[] = [];
+  agent.on("obs.control", async (ctx, change) => {
+    ids.push(ctx.requestContext.session_id);
+    ctx.commit("private.secret", "never auto published");
+    ctx.publish("state.changed", change.observation);
+  });
+  await withAgent(agent, async (url) => {
+    const conn = await connectAgent(url, { required: ["text.control", "app.events"] });
+    try {
+      conn.sendJson({ count: 1 }, "control");
+      const fs = await framesUntil(conn, "app.event");
+      const event = fs.at(-1)!;
+      if (event.type !== "app.event") throw new Error("expected app.event");
+      assert.equal(event.session_id, conn.sessionId);
+      assert.deepEqual(payload(event)["data"], { count: 1 });
+      assert.equal(payload(event)["topic"], "state.changed");
+      assert.deepEqual(ids, [conn.sessionId]);
+      assert.ok(!JSON.stringify(fs).includes("never auto published"));
+    } finally { conn.close(); }
+  });
+});

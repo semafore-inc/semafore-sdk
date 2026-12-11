@@ -23,3 +23,9 @@ The world model reports `world_failed` (`episode`, `reason`) and `world_closed` 
 accepted client commands show up as the `world_action`, `world_reset` and `world_pause` effects.
 Frames never pass through the reducer, so no transcript carries them; the server and binding
 tests check frame delivery and episode fencing.
+
+Application events (`app.events`): `publish` takes `topic`, `data`, optional `task_id` and
+`generation`. Only explicit publication sends `app.event`; context commits stay private. Topic,
+JSON size and complete negotiated frame bounds apply before sequence/replay retention. Task and
+responsive-generation scopes are checked at publication. Delivery uses the ordinary reliable
+sequence, replay and slow-client overflow behavior. These identifiers do not authorize access.

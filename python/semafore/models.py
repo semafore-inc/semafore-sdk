@@ -10,11 +10,12 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Iterable, Mapping
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 from . import _native
 from . import provider as _provider
-from .provider import ChatProvider, SpeechProvider, Transcriber
+from .provider import ChatProvider, ProviderContext, SpeechProvider, Transcriber
 
 if TYPE_CHECKING:
     from .providers.anthropic import Anthropic
@@ -66,6 +67,7 @@ class Model:
         *,
         system: str | None = None,
         max_tokens: int | None = None,
+        context: ProviderContext | None = None,
     ) -> str:
         """Returns the model's full reply to ``prompt`` (a string or chat messages).
 
@@ -77,7 +79,11 @@ class Model:
             messages = [dict(m) for m in prompt]
         if system:
             messages.insert(0, {"role": "system", "content": system})
-        return await self._native.complete(json.dumps(messages), max_tokens)
+        return await self._native.complete(
+            json.dumps(messages),
+            max_tokens,
+            None if context is None else json.dumps(asdict(context)),
+        )
 
     def _bind(self, loop: asyncio.AbstractEventLoop) -> _native.Model:
         """The native model for an agent running on ``loop``."""
@@ -106,6 +112,7 @@ class PythonModel(Model):
         *,
         system: str | None = None,
         max_tokens: int | None = None,
+        context: ProviderContext | None = None,
     ) -> str:
         """Returns the provider's full reply; cancelling the awaiting task stops it."""
         if isinstance(prompt, str):
@@ -114,7 +121,7 @@ class PythonModel(Model):
             messages = [dict(m) for m in prompt]
         if system:
             messages.insert(0, {"role": "system", "content": system})
-        return await _provider.complete(self.provider, messages, max_tokens)
+        return await _provider.complete(self.provider, messages, max_tokens, context)
 
     def _bind(self, loop: asyncio.AbstractEventLoop) -> _native.Model:
         return _provider.bind_chat(self.provider, loop)

@@ -190,6 +190,7 @@ pub fn start_session_with_models(
         events_tx.clone(),
         context.clone(),
         images.clone(),
+        &opts.config,
     );
     // Actions are offered as tools through a wrapper, so every model path sees them.
     let actions = opts
@@ -823,6 +824,7 @@ impl Driver {
             let (tx, rx) = mpsc::unbounded_channel();
             self.speakers.insert(generation, tx);
             let speaker = Speaker {
+                session_id: self.handle.session_id().to_owned(),
                 speech,
                 inbox: self.inbox.clone(),
                 output_id: output_id.clone(),
@@ -843,7 +845,7 @@ impl Driver {
         let turn = Turn {
             model: self.model.clone(),
             hooks: self.hooks.clone(),
-            handle: self.handle.clone(),
+            handle: self.handle.for_output(&output_id, generation),
             inbox: self.inbox.clone(),
             tools: self.tools.clone(),
             max_rounds: self.opts.max_tool_rounds,
@@ -1175,6 +1177,7 @@ impl Turn {
             let request = ChatRequest {
                 messages: messages.clone(),
                 tools: self.tools.clone(),
+                context: Some(self.handle.request_context()),
                 ..Default::default()
             };
             let stream = tokio::spawn(self.model.stream(request, tx, self.token.clone()));

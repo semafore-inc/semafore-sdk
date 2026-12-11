@@ -2,7 +2,7 @@
 # kernels and @semafore-inc/client (npm), the Rust crates (crates.io), and a GitHub Release.
 #
 # A tag vX.Y.Z (scripts/versions.py set X.Y.Z first) builds and tests everything, then
-# publishes. Each registry has its own GitHub environment (pypi, npm, crates-io, github);
+# publishes only the registries in .github/release-targets.json. Each registry has its own GitHub environment (pypi, npm, crates-io, github);
 # give them required reviewers so nothing publishes without a person's approval. Running
 # the workflow by hand (workflow_dispatch) builds and tests everything but publishes nothing.
 #
@@ -23,11 +23,21 @@ env:
 
 jobs:
   versions:
+    outputs:
+      pypi: ${{ steps.targets.outputs.pypi }}
+      npm: ${{ steps.targets.outputs.npm }}
+      crates: ${{ steps.targets.outputs.crates-io }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Every package carries the tag's version
         run: python3 scripts/versions.py check ${{ env.PUBLISH == 'true' && format('--tag {0}', github.ref_name) || '' }}
+
+      - name: Validate reviewed registry selection
+        id: targets
+        run: |
+          python3 -m unittest discover -s scripts -p test_release_targets.py
+          python3 scripts/release_targets.py
 
   ci:
     uses: ./.github/workflows/ci.yml
@@ -153,8 +163,8 @@ jobs:
           if-no-files-found: error
 
   publish-pypi:
-    needs: [ci, wheels, sdist, node-linux, node-other]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [versions, ci, wheels, sdist, node-linux, node-other]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.versions.outputs.pypi == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -172,8 +182,8 @@ jobs:
           skip-existing: true
 
   publish-npm:
-    needs: [ci, wheels, sdist, node-linux, node-other]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [versions, ci, wheels, sdist, node-linux, node-other]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.versions.outputs.npm == 'true'
     runs-on: ubuntu-latest
     environment:
       name: npm
@@ -215,8 +225,8 @@ jobs:
           publish_dir typescript/client
 
   publish-crates:
-    needs: [ci, wheels, sdist, node-linux, node-other]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [versions, ci, wheels, sdist, node-linux, node-other]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.versions.outputs.crates == 'true'
     runs-on: ubuntu-latest
     environment:
       name: crates-io
@@ -246,7 +256,13 @@ jobs:
           done
 
   github-release:
-    needs: [publish-pypi, publish-npm, publish-crates]
+    needs: [versions, publish-pypi, publish-npm, publish-crates]
+    if: >-
+      always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.versions.result == 'success' &&
+      (needs.versions.outputs.pypi != 'true' || needs.publish-pypi.result == 'success') &&
+      (needs.versions.outputs.npm != 'true' || needs.publish-npm.result == 'success') &&
+      (needs.versions.outputs.crates != 'true' || needs.publish-crates.result == 'success')
     runs-on: ubuntu-latest
     environment: github
     permissions:

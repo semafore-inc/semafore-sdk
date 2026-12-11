@@ -86,6 +86,7 @@ export {
   type WorldOutputFormat,
   type WorldState,
   type WorldStatus,
+  type AppEvent,
 } from "./protocol.ts";
 export {
   CONTROL_CHANNEL,

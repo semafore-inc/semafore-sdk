@@ -14,6 +14,7 @@ async fn collect(
 ) -> (Vec<i16>, Result<(), ModelError>) {
     let (tx, mut rx) = mpsc::channel(64);
     let request = SpeechRequest {
+        context: None,
         text: text.into(),
         voice: None,
     };

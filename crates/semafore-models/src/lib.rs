@@ -130,6 +130,18 @@ pub struct ChatRequest {
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub temperature: Option<f32>,
+    /// Native attribution only. Never automatically sent in a remote model request body.
+    #[serde(default, skip_serializing)]
+    pub context: Option<ProviderContext>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderContext {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

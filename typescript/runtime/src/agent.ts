@@ -72,6 +72,13 @@ export interface SpawnOptions {
 }
 
 /** What handlers and tools see of their session. */
+/** Native attribution, never an authorization grant or prompt content. */
+export interface ProviderContext {
+  readonly session_id: string;
+  readonly generation?: number;
+  readonly output_id?: string;
+}
+
 export class Context {
   readonly #agent: Agent;
   /** @internal */
@@ -88,6 +95,15 @@ export class Context {
 
   get sessionId(): string {
     return this.session.sessionId;
+  }
+
+  get requestContext(): ProviderContext {
+    return JSON.parse(this.session.requestContext) as ProviderContext;
+  }
+
+  /** Explicit reliable event; requires app.events. Private context stays private. */
+  publish(topic: string, data: unknown): void {
+    this.session.publish(topic, toJson(data), undefined);
   }
 
   get models(): Models {
@@ -159,6 +175,11 @@ export class TaskContext extends Context {
     super(agent, session, signal);
     this.taskId = taskId;
     this.deps = deps;
+  }
+
+  /** Fenced on this task's state, deadline, originating turn and reads at publication. */
+  override publish(topic: string, data: unknown): void {
+    this.session.publish(topic, toJson(data), this.taskId);
   }
 
   /** Commits `value` when the task finishes, if its reads are still current. One per task. */

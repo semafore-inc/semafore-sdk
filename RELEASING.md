@@ -1,6 +1,6 @@
 # Releasing the Semafore SDK
 
-One tag publishes everything at one version:
+One tag builds everything at one version and publishes the reviewed registry selection:
 
 | Registry | Packages |
 |---|---|
@@ -37,15 +37,33 @@ Owners: GitHub org `semafore-inc`, npm org `semafore-inc` (scope `@semafore-inc`
    new crates, save it as `CARGO_REGISTRY_TOKEN`; after the first release add a trusted
    publisher to each of the six crates and delete the secret.
 
-### Status (2026-12-06)
+### Registry setup status (updated 2026-12-11)
 
 | Step | State |
 |---|---|
-| 1. Repository | Done: `semafore-inc/semafore-sdk` created **private**, `main` pushed by `split-repo.sh`. Make it public before releasing. |
-| 2. Environments | Done: `pypi`, `npm`, `crates-io`, `github`, each limited to tags `v*`. Required reviewers were refused on the private repository (free plan); add them once it is public. |
+| 1. Repository | Public as explicitly approved by the user on 2026-12-11. Only the SDK repository visibility changed; platform repository remains separate. |
+| 2. Environments | Verified 2026-12-11: all four require reviewer `rkd0608`; existing tag policies were preserved. Human environment approval remains required before publication. |
 | 3. PyPI | Done: pending publisher for `semafore` (`semafore-inc/semafore-sdk`, `release.yml`, `pypi`), on the account that requested the "Semafore" PyPI organization. A pending publisher does not reserve the name until the first release creates the project. |
 | 4. npm | Org `semafore-inc` exists with no packages. Still to do by a person: the first-release `NPM_TOKEN`. |
 | 5. crates.io | Still to do by a person: the first-release `CARGO_REGISTRY_TOKEN`. |
+
+## Python-first release selection (2026-12-11)
+
+`.github/release-targets.json` currently selects only `pypi`, matching the user's Python
+release request. The tagged source fixes this selection; the workflow validates it before
+building. All existing CI, wheel installation/conformance, kernel build/smoke, tag-version,
+OIDC and required environment reviewer gates remain. npm and crates.io publication jobs are
+skipped, so their first-release tokens are unnecessary. The GitHub release waits for every
+selected registry and carries the built artifacts; their presence does not mean npm/crates
+were published. Manual workflow dispatch remains a rehearsal and never publishes.
+
+To release the other registries later, review a new selection containing `npm` and/or
+`crates-io`, complete their registry setup, and use a new version/tag. Never silently reuse a
+published version for changed source. The public repository and required-reviewer setup above
+remain prerequisites. No SDK source snapshot or tag is frozen until the new native APIs pass
+verification. The dedicated platform chat owns the one frozen tag/workflow trigger after the user explicitly
+authorized publication and SDK visibility/reviewer setup. The coordinating Reality Quest chat
+will inspect/install the resulting release and must not trigger a duplicate tag.
 
 ## Each release
 

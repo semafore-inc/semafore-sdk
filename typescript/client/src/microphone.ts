@@ -70,6 +70,10 @@ export interface MicrophoneOptions {
   context?: AudioContext;
   /** Called with every frame sent (float samples at the track's rate), for meters. */
   onFrame?: (frame: Float32Array) => void;
+  /** Once when an audio device unexpectedly ends. Explicit close/abort does not notify. */
+  onEnded?: () => void;
+  /** Cancels opening or live capture, including a permission response arriving after abort. */
+  signal?: AbortSignal;
 }
 
 /** A live microphone streaming into a session. */
@@ -82,6 +86,15 @@ export class Microphone {
   #ownsContext: boolean;
   #encoder: PacketEncoder | undefined;
   #muted = false;
+  #closed = false;
+  #onEnded: (() => void) | undefined;
+  #removeAbort: (() => void) | undefined;
+  #ended = (): void => {
+    if (this.#closed) return;
+    const notify = this.#onEnded;
+    this.close();
+    notify?.();
+  };
 
   private constructor(
     track: AudioTrack,
@@ -90,6 +103,7 @@ export class Microphone {
     node: AudioWorkletNode,
     source: MediaStreamAudioSourceNode,
     ownsContext: boolean,
+    onEnded: (() => void) | undefined,
   ) {
     this.track = track;
     this.context = context;
@@ -97,11 +111,16 @@ export class Microphone {
     this.#node = node;
     this.#source = source;
     this.#ownsContext = ownsContext;
+    this.#onEnded = onEnded;
+    for (const track of stream.getAudioTracks()) track.addEventListener("ended", this.#ended);
   }
 
   /** Asks for the microphone and starts streaming. Call from a user gesture. */
   static async open(conn: AgentConnection, opts: MicrophoneOptions = {}): Promise<Microphone> {
+    const abortError = (): DOMException => new DOMException("Microphone opening aborted", "AbortError");
+    if (opts.signal?.aborted) throw abortError();
     const opus = await useOpus(conn, opts);
+    if (opts.signal?.aborted) throw abortError();
     const rate = opts.sampleRate ?? (opus ? 48_000 : 16_000);
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -113,11 +132,25 @@ export class Microphone {
       },
     });
     const ownsContext = opts.context === undefined;
-    const context = opts.context ?? new AudioContext();
+    let context = opts.context;
+    let mic: Microphone | undefined;
+    let lost = false;
+    const ended = (): void => { lost = true; };
+    const audioTracks = stream.getAudioTracks();
+    for (const track of audioTracks) track.addEventListener("ended", ended);
+    const check = (): void => {
+      if (opts.signal?.aborted) throw abortError();
+      if (lost || audioTracks.length === 0 || audioTracks.some((track) => track.readyState === "ended")) {
+        throw new Error("Microphone ended while opening");
+      }
+    };
     try {
+      check();
+      context ??= new AudioContext();
       const url = URL.createObjectURL(new Blob([TAP], { type: "text/javascript" }));
       try {
         await context.audioWorklet.addModule(url);
+        check();
       } finally {
         URL.revokeObjectURL(url);
       }
@@ -128,12 +161,19 @@ export class Microphone {
         channels: 1,
         codec: opus ? "opus" : "pcm_s16le",
       });
-      const mic = new Microphone(track, context, stream, node, source, ownsContext);
+      mic = new Microphone(track, context, stream, node, source, ownsContext, opts.onEnded);
+      const opened = mic;
+      if (opts.signal) {
+        const signal = opts.signal;
+        const abort = (): void => opened.close();
+        signal.addEventListener("abort", abort, { once: true });
+        opened.#removeAbort = () => signal.removeEventListener("abort", abort);
+      }
       const send = opus ? mic.#opusSender(rate, opts.codecs) : (f: Float32Array) => track.sendPcm(floatToPcm16(f));
       const resampler = new Resampler(context.sampleRate, rate);
       const framer = new Framer(Math.round((rate * (opts.frameMs ?? 20)) / 1000));
       node.port.onmessage = (ev: MessageEvent<Float32Array>) => {
-        if (mic.#muted) {
+        if (opened.#muted || opened.#closed) {
           return;
         }
         for (const frame of framer.push(resampler.process(ev.data))) {
@@ -141,7 +181,7 @@ export class Microphone {
           try {
             send(frame);
           } catch {
-            mic.close();
+            opened.close();
             return;
           }
         }
@@ -150,15 +190,19 @@ export class Microphone {
       if (context.state === "suspended") {
         await context.resume();
       }
+      check();
       return mic;
     } catch (e) {
-      for (const t of stream.getTracks()) {
-        t.stop();
-      }
-      if (ownsContext) {
-        await context.close();
+      if (mic) mic.close();
+      else {
+        for (const t of stream.getTracks()) t.stop();
+        if (ownsContext && context) {
+          try { await context.close(); } catch { /* preserve the opening error */ }
+        }
       }
       throw e;
+    } finally {
+      for (const track of audioTracks) track.removeEventListener("ended", ended);
     }
   }
 
@@ -189,11 +233,17 @@ export class Microphone {
 
   /** Releases the microphone and closes the track. */
   close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#onEnded = undefined;
+    this.#removeAbort?.();
+    this.#removeAbort = undefined;
     this.#node.port.onmessage = null;
-    this.#encoder?.close();
-    this.#source.disconnect();
-    this.#node.disconnect();
+    try { this.#encoder?.close(); } catch { /* continue capture cleanup */ }
+    try { this.#source.disconnect(); } catch { /* already disconnected */ }
+    try { this.#node.disconnect(); } catch { /* already disconnected */ }
     for (const t of this.#stream.getTracks()) {
+      t.removeEventListener("ended", this.#ended);
       t.stop();
     }
     try {
@@ -202,7 +252,7 @@ export class Microphone {
       // The connection is already closed.
     }
     if (this.#ownsContext) {
-      void this.context.close();
+      void this.context.close().catch(() => {});
     }
   }
 }

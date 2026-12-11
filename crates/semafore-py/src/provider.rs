@@ -189,6 +189,7 @@ pub(crate) fn request_json(request: &ChatRequest) -> Value {
         "tools": request.tools,
         "max_tokens": request.max_tokens,
         "temperature": request.temperature,
+        "context": request.context,
     })
 }
 
@@ -260,7 +261,7 @@ impl SpeechModel for PySpeechModel {
         audio: mpsc::Sender<Vec<i16>>,
         cancel: CancellationToken,
     ) -> BoxFuture<Result<(), ModelError>> {
-        let arg = json!({"text": request.text, "voice": request.voice});
+        let arg = json!({"text": request.text, "voice": request.voice,"context":request.context});
         self.target.run("_synthesize", arg, cancel, move |item| {
             let audio = audio.clone();
             async move {

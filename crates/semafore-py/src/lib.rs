@@ -109,14 +109,20 @@ impl PyModel {
 
     /// Completes `messages_json` (a list of `{"role", "content"}`) and returns the full text.
     /// Cancelling the awaitable stops the request.
-    #[pyo3(signature = (messages_json, max_tokens=None))]
+    #[pyo3(signature = (messages_json, max_tokens=None, context_json=None))]
     fn complete<'py>(
         &self,
         py: Python<'py>,
         messages_json: String,
         max_tokens: Option<u32>,
+        context_json: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let messages: Vec<ChatMessage> = serde_json::from_str(&messages_json).map_err(value_err)?;
+        let context = match context_json {
+            Some(s) => serde_json::from_str::<Option<semafore_models::ProviderContext>>(&s)
+                .map_err(value_err)?,
+            None => None,
+        };
         let model = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let cancel = CancellationToken::new();
@@ -125,6 +131,7 @@ impl PyModel {
             let request = ChatRequest {
                 messages,
                 max_tokens,
+                context,
                 ..Default::default()
             };
             let stream = tokio::spawn(model.stream(request, tx, cancel));
@@ -182,6 +189,28 @@ impl PySession {
     fn commit(&self, key: String, value_json: String) -> PyResult<()> {
         self.inner
             .commit(key, parse_json(&value_json)?)
+            .map_err(runtime_err)
+    }
+
+    #[getter]
+    fn request_context(&self) -> String {
+        serde_json::to_string(&self.inner.request_context()).unwrap_or_else(|_| "null".into())
+    }
+
+    #[pyo3(signature = (topic, data_json, task_id=None))]
+    fn publish(&self, topic: String, data_json: String, task_id: Option<String>) -> PyResult<()> {
+        if data_json.len() > semafore_core::protocol::MAX_APP_EVENT_BYTES {
+            return Err(value_err("application event exceeds 16 KiB"));
+        }
+        let id = match task_id {
+            Some(id) => Some(
+                semafore_core::task::parse_task_id(&id)
+                    .ok_or_else(|| value_err("invalid native task ID"))?,
+            ),
+            None => None,
+        };
+        self.inner
+            .publish(topic, parse_json(&data_json)?, id)
             .map_err(runtime_err)
     }
 

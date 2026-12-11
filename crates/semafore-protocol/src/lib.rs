@@ -10,8 +10,12 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+mod app_event;
 pub mod binary;
 mod negotiate;
+pub use app_event::{
+    AppEvent, FEATURE_APP_EVENTS, MAX_APP_EVENT_BYTES, MAX_APP_EVENT_TOPIC_BYTES, valid_app_event,
+};
 mod world;
 
 pub use negotiate::{Supported, negotiate};
@@ -298,6 +302,8 @@ pub struct ServerFrame {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "payload")]
 pub enum ServerMessage {
+    #[serde(rename = "app.event")]
+    AppEvent(AppEvent),
     #[serde(rename = "runtime.welcome")]
     RuntimeWelcome(RuntimeWelcome),
     #[serde(rename = "command.ack")]
@@ -330,6 +336,7 @@ impl ServerMessage {
     /// Wire `type` string of this message.
     pub fn type_name(&self) -> &'static str {
         match self {
+            Self::AppEvent(_) => "app.event",
             Self::RuntimeWelcome(_) => "runtime.welcome",
             Self::CommandAck(_) => "command.ack",
             Self::ObservationGap(_) => "observation.gap",

@@ -86,6 +86,34 @@
       ],
       "type": "object"
     },
+    "AppEvent": {
+      "description": "Explicit application publication. Private context is never automatically exposed.",
+      "properties": {
+        "context_version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "data": true,
+        "generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "topic": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "topic",
+        "data",
+        "context_version"
+      ],
+      "type": "object"
+    },
     "AudioCodec": {
       "oneOf": [
         {
@@ -848,6 +876,22 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "Frame sent from the runtime to a client.",
   "oneOf": [
+    {
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/AppEvent"
+        },
+        "type": {
+          "const": "app.event",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
     {
       "properties": {
         "payload": {

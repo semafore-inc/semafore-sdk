@@ -22,6 +22,7 @@ export {
   type JsonSchema,
   type Lane,
   type Models,
+  type ProviderContext,
   type SpawnOptions,
   type Survives,
   TaskContext,

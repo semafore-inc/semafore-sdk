@@ -30,6 +30,7 @@ __all__ = [
     "ChatRequest",
     "ImageInput",
     "Message",
+    "ProviderContext",
     "SpeechProvider",
     "ToolCall",
     "Transcriber",
@@ -69,6 +70,22 @@ class Message:
 
 
 @dataclass(frozen=True)
+class ProviderContext:
+    """Native session attribution, never a grant or model prompt content."""
+
+    session_id: str
+    generation: int | None = None
+    output_id: str | None = None
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any] | None) -> ProviderContext | None:
+        """Parses optional native attribution from a binding request."""
+        if value is None:
+            return None
+        return cls(value["session_id"], value.get("generation"), value.get("output_id"))
+
+
+@dataclass(frozen=True)
 class ChatRequest:
     """What the runtime asks a chat provider for: the rendered conversation and tools.
 
@@ -79,6 +96,7 @@ class ChatRequest:
     tools: tuple[Mapping[str, Any], ...] = ()
     max_tokens: int | None = None
     temperature: float | None = None
+    context: ProviderContext | None = None
 
     @classmethod
     def from_json(cls, raw: str) -> ChatRequest:
@@ -89,6 +107,7 @@ class ChatRequest:
             tools=tuple(v.get("tools") or ()),
             max_tokens=v.get("max_tokens"),
             temperature=v.get("temperature"),
+            context=ProviderContext.from_mapping(v.get("context")),
         )
 
 
@@ -125,18 +144,28 @@ class ChatProvider(abc.ABC):
         """
 
 
-class SpeechProvider(abc.ABC):
+class SpeechProvider:
     """A streaming text-to-speech model written in Python. Audio is mono 16-bit."""
 
     name: str = "python-speech"
     sample_rate: int = 24_000
 
-    @abc.abstractmethod
     def synthesize(self, text: str, voice: str | None) -> AsyncIterator[bytes]:
         """Yields ``s16le`` PCM at ``sample_rate`` in pieces of any size.
 
         ``voice`` is the session's voice, or ``None`` for the provider's default.
         """
+        raise NotImplementedError("override synthesize or synthesize_with_context")
+
+    def synthesize_with_context(
+        self, text: str, voice: str | None, context: ProviderContext | None
+    ) -> AsyncIterator[bytes]:
+        """Contextual synthesis; existing providers continue through ``synthesize``.
+
+        Native responsive output supplies session/generation/output identity. Standalone
+        calls may supply ``None``. This context never authorizes access to another session.
+        """
+        return self.synthesize(text, voice)
 
 
 class Transcriber(abc.ABC):
@@ -185,7 +214,11 @@ class _SpeechAdapter:
 
     async def _run(self, request_json: str, sink: _native.Sink) -> None:
         request = json.loads(request_json)
-        stream = self.provider.synthesize(request["text"], request.get("voice"))
+        stream = self.provider.synthesize_with_context(
+            request["text"],
+            request.get("voice"),
+            ProviderContext.from_mapping(request.get("context")),
+        )
         carry = b""
         try:
             async for piece in stream:
@@ -251,12 +284,16 @@ def bind_speech(provider: SpeechProvider, loop: asyncio.AbstractEventLoop) -> _n
 
 
 async def complete(
-    provider: ChatProvider, messages: Iterable[Mapping[str, Any]], max_tokens: int | None
+    provider: ChatProvider,
+    messages: Iterable[Mapping[str, Any]],
+    max_tokens: int | None,
+    context: ProviderContext | None = None,
 ) -> str:
     """The full reply of a Python chat provider, for ``Model.complete``."""
     request = ChatRequest(
         messages=tuple(Message(role=m["role"], content=m.get("content") or "") for m in messages),
         max_tokens=max_tokens,
+        context=context,
     )
     parts: list[str] = []
     stream = provider.stream(request)

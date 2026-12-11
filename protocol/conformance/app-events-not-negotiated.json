@@ -1,0 +1,22 @@
+{
+  "name": "app-events-not-negotiated",
+  "description": "No publication without app.events negotiation.",
+  "session": {
+    "features": [
+      "text.control"
+    ]
+  },
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "publish",
+      "topic": "state",
+      "data": {
+        "count": 1
+      },
+      "task_id": null,
+      "generation": null,
+      "expect": []
+    }
+  ]
+}

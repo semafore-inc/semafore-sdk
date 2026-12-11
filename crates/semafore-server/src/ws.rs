@@ -83,6 +83,7 @@ impl Runtime {
                         FEATURE_AUDIO_OPUS.to_owned(),
                         FEATURE_VIDEO_INPUT.to_owned(),
                         FEATURE_RESIDENT_REATTACH.to_owned(),
+                        semafore_core::protocol::FEATURE_APP_EVENTS.to_owned(),
                     ])
                     .collect(),
             },

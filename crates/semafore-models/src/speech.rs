@@ -21,6 +21,7 @@ pub struct SpeechRequest {
     pub text: String,
     /// Provider voice name; `None` uses the provider's configured default.
     pub voice: Option<String>,
+    pub context: Option<crate::ProviderContext>,
 }
 
 /// A streaming text-to-speech model.

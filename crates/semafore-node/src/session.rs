@@ -34,6 +34,34 @@ impl Session {
         self.inner.session_id().to_owned()
     }
 
+    #[napi(getter)]
+    pub fn request_context(&self) -> String {
+        serde_json::to_string(&self.inner.request_context()).unwrap_or_else(|_| "null".into())
+    }
+
+    /// Explicit, negotiated, bounded application publication through the reducer.
+    #[napi]
+    pub fn publish(
+        &self,
+        topic: String,
+        data_json: String,
+        task_id: Option<String>,
+    ) -> napi::Result<()> {
+        if data_json.len() > semafore_core::protocol::MAX_APP_EVENT_BYTES {
+            return Err(value_err("application event exceeds 16 KiB"));
+        }
+        let id = match task_id {
+            Some(id) => Some(
+                semafore_core::task::parse_task_id(&id)
+                    .ok_or_else(|| value_err("invalid native task ID"))?,
+            ),
+            None => None,
+        };
+        self.inner
+            .publish(topic, parse_json(&data_json)?, id)
+            .map_err(runtime_err)
+    }
+
     /// Requests a task. Never blocks; throws if the session ended or its inbox is full.
     #[napi]
     pub fn spawn(

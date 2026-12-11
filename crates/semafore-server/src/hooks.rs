@@ -4,7 +4,7 @@ use crate::images::{Image, ImageStore};
 use semafore_core::context::{Dep, Key, Version};
 use semafore_core::reducer::{Event, TaskOutcome, TaskSpec};
 use semafore_core::task::TaskId;
-use semafore_models::{BoxFuture, ToolCall, ToolSpec};
+use semafore_models::{BoxFuture, ProviderContext, ToolCall, ToolSpec};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -140,6 +140,10 @@ pub enum SessionError {
     Closed,
     #[error("the session inbox is full")]
     Busy,
+    #[error("app.events was not negotiated")]
+    FeatureUnavailable,
+    #[error("invalid application event topic or payload size")]
+    InvalidPublication,
 }
 
 /// A cheap handle that agent code uses to act on its session.
@@ -149,6 +153,11 @@ pub struct SessionHandle {
     events: mpsc::Sender<Event>,
     context: Arc<RwLock<BTreeMap<Key, Value>>>,
     images: Arc<RwLock<ImageStore>>,
+    app_events: bool,
+    max_control_bytes: usize,
+    version: Arc<str>,
+    generation: Option<u64>,
+    output_id: Option<Arc<str>>,
 }
 
 impl SessionHandle {
@@ -157,17 +166,82 @@ impl SessionHandle {
         events: mpsc::Sender<Event>,
         context: Arc<RwLock<BTreeMap<Key, Value>>>,
         images: Arc<RwLock<ImageStore>>,
+        config: &semafore_core::reducer::SessionConfig,
     ) -> Self {
         Self {
             session_id: session_id.into(),
             events,
             context,
             images,
+            app_events: config
+                .features
+                .iter()
+                .any(|f| f == semafore_core::protocol::FEATURE_APP_EVENTS),
+            max_control_bytes: config.limits.max_control_frame_bytes as usize,
+            version: config.version.clone().into(),
+            generation: None,
+            output_id: None,
         }
     }
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub fn request_context(&self) -> ProviderContext {
+        ProviderContext {
+            session_id: self.session_id().to_owned(),
+            generation: self.generation,
+            output_id: self.output_id.as_deref().map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn for_output(&self, output_id: &str, generation: u64) -> Self {
+        Self {
+            generation: Some(generation),
+            output_id: Some(output_id.into()),
+            ..self.clone()
+        }
+    }
+
+    /// Enqueues an explicit publication. Delivery is still fenced by the reducer.
+    pub fn publish(
+        &self,
+        topic: String,
+        data: Value,
+        task_id: Option<TaskId>,
+    ) -> Result<(), SessionError> {
+        use semafore_core::protocol::{AppEvent, ServerFrame, ServerMessage, valid_app_event};
+        if !self.app_events {
+            return Err(SessionError::FeatureUnavailable);
+        }
+        if !valid_app_event(&topic, &data) {
+            return Err(SessionError::InvalidPublication);
+        }
+        // Conservative envelope bound before enqueue: actual sequence/context counters are
+        // no larger than these, so a successfully queued event cannot exceed the wire cap.
+        let frame = ServerFrame {
+            v: self.version.to_string(),
+            session_id: self.session_id.to_string(),
+            attachment_epoch: u64::MAX,
+            server_seq: u64::MAX,
+            reply_to: None,
+            body: ServerMessage::AppEvent(AppEvent {
+                topic: topic.clone(),
+                data: data.clone(),
+                context_version: u64::MAX,
+                generation: self.generation,
+            }),
+        };
+        if serde_json::to_vec(&frame).map_or(true, |f| f.len() > self.max_control_bytes) {
+            return Err(SessionError::InvalidPublication);
+        }
+        self.push(Event::Publish {
+            topic,
+            data,
+            task_id,
+            generation: self.generation,
+        })
     }
 
     /// Requests a task. Its status reaches the client as `task.status`.
@@ -229,5 +303,34 @@ pub fn key_matches(pattern: &str, key: &str) -> bool {
     match pattern.strip_suffix('*') {
         Some(prefix) => key.starts_with(prefix),
         None => pattern == key,
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    #[test]
+    fn inbox_backpressure_and_closed_session_refuse_publications() {
+        let (tx, rx) = mpsc::channel(1);
+        let mut cfg = semafore_core::reducer::SessionConfig::new("s");
+        cfg.features
+            .push(semafore_core::protocol::FEATURE_APP_EVENTS.into());
+        let handle = SessionHandle::new(
+            "s",
+            tx,
+            Arc::new(RwLock::new(BTreeMap::new())),
+            Arc::new(RwLock::new(ImageStore::default())),
+            &cfg,
+        );
+        assert_eq!(handle.publish("a".into(), Value::Null, None), Ok(()));
+        assert_eq!(
+            handle.publish("a".into(), Value::Null, None),
+            Err(SessionError::Busy)
+        );
+        drop(rx);
+        assert_eq!(
+            handle.publish("a".into(), Value::Null, None),
+            Err(SessionError::Closed)
+        );
     }
 }

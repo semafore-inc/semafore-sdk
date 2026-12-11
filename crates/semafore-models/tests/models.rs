@@ -268,3 +268,26 @@ fn vision_requests_carry_images_as_content_parts() {
         "what is this"
     );
 }
+
+#[test]
+fn native_provider_context_is_not_serialized_into_remote_requests() {
+    use semafore_models::{ChatRequest, OpenAiCompatible, ProviderContext};
+    let request = ChatRequest {
+        context: Some(ProviderContext {
+            session_id: "private-session".into(),
+            generation: Some(42),
+            output_id: Some("out_private".into()),
+        }),
+        ..user("hello")
+    };
+    assert!(
+        !serde_json::to_string(&request)
+            .unwrap()
+            .contains("private-session")
+    );
+    let body = OpenAiCompatible::new("m", "http://local", None)
+        .unwrap()
+        .request_body(&request);
+    assert!(body.get("context").is_none());
+    assert!(!body.to_string().contains("private-session"));
+}

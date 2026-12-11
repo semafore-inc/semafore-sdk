@@ -52,6 +52,13 @@ pub enum TaskOutcome {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
+    /// Explicit publication from trusted application code, with optional native fences.
+    Publish {
+        topic: String,
+        data: Value,
+        task_id: Option<TaskId>,
+        generation: Option<u64>,
+    },
     /// A frame from the attached client.
     Client {
         frame: ClientFrame,

@@ -11,6 +11,8 @@ import { currentHost, type Host, packageName, platformFor } from "./platform.ts"
 /** A live session as the kernel exposes it; values cross as JSON strings. */
 export interface NativeSession {
   readonly sessionId: string;
+  readonly requestContext: string;
+  publish(topic: string, dataJson: string, taskId: string | undefined): void;
   spawn(
     name: string,
     reads: string[],

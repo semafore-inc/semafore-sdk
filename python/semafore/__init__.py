@@ -14,6 +14,7 @@ from . import actions, client, models, testing, vad, worlds
 from .actions import ActionStore
 from .agent import Agent, Change, Context, Image, Models, TaskContext, Utterance
 from .runner import run, serve
+from .provider import ProviderContext
 
 __all__ = [
     "ActionStore",
@@ -22,6 +23,7 @@ __all__ = [
     "Context",
     "Image",
     "Models",
+    "ProviderContext",
     "TaskContext",
     "Utterance",
     "actions",

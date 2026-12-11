@@ -184,6 +184,7 @@ pub(crate) struct SpeakJob {
 }
 
 pub(crate) struct Speaker {
+    pub session_id: String,
     pub speech: Arc<dyn SpeechModel>,
     pub inbox: mpsc::Sender<Event>,
     pub output_id: String,
@@ -227,6 +228,11 @@ impl Speaker {
             let request = SpeechRequest {
                 text: job.text,
                 voice: self.voice.clone(),
+                context: Some(semafore_models::ProviderContext {
+                    session_id: self.session_id.clone(),
+                    generation: Some(self.generation),
+                    output_id: Some(self.output_id.clone()),
+                }),
             };
             let synth = tokio::spawn(self.speech.synthesize(request, tx, self.cancel.clone()));
             while let Some(piece) = rx.recv().await {

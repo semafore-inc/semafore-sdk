@@ -12,6 +12,7 @@
 //! Cancellation ([`Effect::CancelGeneration`], [`Effect::CancelTask`]) only saves compute.
 
 mod actions;
+mod app_events;
 mod media;
 mod playback;
 mod resident;
@@ -242,6 +243,12 @@ impl SessionReducer {
             Event::SpawnTask { spec } => self.on_spawn(now_ms, spec),
             Event::TaskFinished { task_id, outcome } => self.on_finished(now_ms, task_id, outcome),
             Event::Commit { key, value } => self.commit(key, value),
+            Event::Publish {
+                topic,
+                data,
+                task_id,
+                generation,
+            } => self.on_publish(now_ms, topic, data, task_id, generation),
             Event::Tick => self.on_tick(now_ms),
             Event::OutputFailed {
                 output_id,

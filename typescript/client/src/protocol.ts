@@ -17,6 +17,7 @@ export const Feature = {
   actionProposal: "action.proposal",
   residentReattach: "resident.reattach",
   worldStream: "world.stream",
+  appEvents: "app.events",
 } as const;
 
 export type AudioCodec = "pcm_s16le" | "opus";
@@ -57,6 +58,13 @@ export interface WorldStatus {
   episode: number;
   state: WorldState;
   reason?: string;
+}
+
+export interface AppEvent {
+  topic: string;
+  data: unknown;
+  context_version: number;
+  generation?: number;
 }
 
 export interface Welcome {
@@ -151,6 +159,7 @@ export interface ActionStatus {
 
 /** A JSON frame from the runtime. Unknown types pass through untyped. */
 export type ServerFrame =
+  | Envelope<"app.event", AppEvent>
   | Envelope<"output.delta", OutputDelta>
   | Envelope<"output.completed", OutputCompleted>
   | Envelope<"output.invalidated", OutputInvalidated>

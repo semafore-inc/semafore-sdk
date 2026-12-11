@@ -1,0 +1,64 @@
+{
+  "name": "app-events-explicit",
+  "description": "Private context stays private. Only explicit, negotiated bounded publications use reliable session frames; stale generations are fenced.",
+  "session": {
+    "features": [
+      "text.control",
+      "app.events"
+    ]
+  },
+  "steps": [
+    {
+      "at_ms": 1,
+      "event": "commit",
+      "key": "private.secret",
+      "value": "hidden",
+      "expect": [],
+      "expect_effects": [
+        "context_changed"
+      ]
+    },
+    {
+      "at_ms": 2,
+      "event": "publish",
+      "topic": "state.changed",
+      "data": {
+        "count": 1
+      },
+      "task_id": null,
+      "generation": null,
+      "expect": [
+        "app.event"
+      ],
+      "expect_payloads": [
+        {
+          "topic": "state.changed",
+          "data": {
+            "count": 1
+          },
+          "context_version": 1
+        }
+      ]
+    },
+    {
+      "at_ms": 3,
+      "event": "publish",
+      "topic": "bad topic",
+      "data": {},
+      "task_id": null,
+      "generation": null,
+      "expect": []
+    },
+    {
+      "at_ms": 4,
+      "event": "publish",
+      "topic": "state",
+      "data": {
+        "stale": true
+      },
+      "task_id": null,
+      "generation": 99,
+      "expect": []
+    }
+  ]
+}
